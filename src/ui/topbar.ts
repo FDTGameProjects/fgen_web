@@ -374,12 +374,6 @@ export class TopBarUI {
       return b;
     };
 
-    const makeSep = (): HTMLSpanElement => {
-      const s = document.createElement('span');
-      s.className = 'tb-sep';
-      return s;
-    };
-
     // Group 1: Images
     const prevImgBtn = makeTbBtn('◀', '上一张图片 (↓)', () => this.ctrl.prevImage(), 'icon-only');
     this.tbImgLabel = makeTbBtn('图片 1/1', '打开图片相册 (F2)', () => this.dialogs.openImageGallery(), 'tb-wide');
@@ -449,34 +443,20 @@ export class TopBarUI {
     const clearBtn = makeTbBtn('清屏', '清除画面烟雾并停止声音 (Del)', () => this.ctrl.clearAllEffects());
     const shotBtn = makeTbBtn('截图', '保存当前画面为 PNG (F9)', () => this.ctrl.takeScreenshot());
 
+    const makeGroup = (...els: HTMLElement[]): HTMLDivElement => {
+      const g = document.createElement('div');
+      g.className = 'tb-group';
+      g.append(...els);
+      return g;
+    };
+
     toolbar.append(
-      prevImgBtn,
-      this.tbImgLabel,
-      nextImgBtn,
-      addImgBtn,
-      makeSep(),
-      this.tbHoleBtn,
-      makeSep(),
-      this.tbPatternBtn,
-      colorBtn,
-      paramBtn,
-      makeSep(),
-      this.tbShakeBtn,
-      shakeCfgBtn,
-      this.tbDepthBtn,
-      this.tbDepthOffsetWrap,
-      makeSep(),
-      this.tbSourceBtn,
-      synthBtn,
-      this.tbMuteBtn,
-      makeSep(),
-      this.tbAutoBtn,
-      zoomInBtn,
-      zoomOutBtn,
-      this.tbZoomFocusBtn,
-      centerBtn,
-      clearBtn,
-      shotBtn,
+      makeGroup(prevImgBtn, this.tbImgLabel, nextImgBtn, addImgBtn),
+      makeGroup(this.tbHoleBtn, this.tbPatternBtn, colorBtn, paramBtn),
+      makeGroup(this.tbShakeBtn, shakeCfgBtn),
+      makeGroup(this.tbDepthBtn, this.tbDepthOffsetWrap),
+      makeGroup(this.tbSourceBtn, synthBtn, this.tbMuteBtn),
+      makeGroup(this.tbAutoBtn, zoomInBtn, zoomOutBtn, this.tbZoomFocusBtn, centerBtn, clearBtn, shotBtn),
     );
     this.topbarEl.appendChild(toolbar);
 

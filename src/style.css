@@ -182,21 +182,32 @@ body {
   margin: 4px 6px;
 }
 
-/* Quick Ribbon Toolbar */
+/* Quick Ribbon Toolbar (auto-wraps cleanly when desktop window narrows) */
 .win-toolbar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  height: 38px;
-  padding: 0 8px;
-  gap: 4px;
+  min-height: 38px;
+  padding: 5px 8px;
+  gap: 5px 10px;
   background: var(--bg-bar-2);
   border-bottom: 1px solid var(--border);
-  overflow-x: auto;
-  scrollbar-width: none;
 }
 
-.win-toolbar::-webkit-scrollbar {
-  display: none;
+.tb-group {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 3px;
+  min-width: 0;
+  max-width: 100%;
+  padding-right: 8px;
+  border-right: 1px solid var(--border);
+}
+
+.tb-group:last-child {
+  padding-right: 0;
+  border-right: none;
 }
 
 .tb-btn {
@@ -1288,6 +1299,20 @@ body {
   padding: 1px 5px;
   border-radius: 3px;
   font-family: Consolas, monospace;
+}
+
+@media (max-width: 1360px) {
+  .tb-btn {
+    padding: 0 7px;
+  }
+
+  .tb-btn.tb-wide {
+    max-width: 140px;
+  }
+
+  .tb-slider-input {
+    width: 62px;
+  }
 }
 
 /* ==================== Responsive Mobile Layout (<= 860px) ==================== */
