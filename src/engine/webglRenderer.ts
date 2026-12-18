@@ -1,0 +1,1090 @@
+import { GM, PT_SHAPE_FILES } from './constants';
+import type { DepthMapData } from './depthService';
+import { gmTriWave, type PartSystem } from './particleEngine';
+
+export interface TextureAsset {
+  key: string;
+  glTex: WebGLTexture | null;
+  source: HTMLImageElement | HTMLCanvasElement;
+  width: number;
+  height: number;
+  originX: number;
+  originY: number;
+  u0?: number;
+  v0?: number;
+  u1?: number;
+  v1?: number;
+  subFrames?: TextureAsset[];
+}
+
+export interface ViewRect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+export interface DepthImageShakeParams {
+  depthTex: WebGLTexture;
+  holeUvX: number;
+  holeUvY: number;
+  holeDepth: number;
+  shakeUvX: number;
+  shakeUvY: number;
+  pulse: number; // radial elastic pressure bulge
+  focus: number; // 0 = whole foreground subject, 1 = localized around hole
+  heatmapAlpha: number; // 0 = off, >0 = false-color depth overlay
+}
+
+export interface DepthParticleRenderOptions {
+  depthTex: WebGLTexture | null;
+  imgX: number;
+  imgY: number;
+  imgW: number;
+  imgH: number;
+  occlusionEnabled: boolean;
+  occlusionSoftness: number;
+  volumetricStrength: number;
+  perspectiveStrength: number;
+  refDepth: number;
+}
+
+const MAX_QUADS = 16384;
+const FLOATS_PER_VERTEX = 8; // x, y, u, v, r, g, b, a
+const DEPTH_FLOATS_PER_VERTEX = 11; // x, y, u, v, r, g, b, a, localU, localV, partZ
+const VERTS_PER_QUAD = 6;
+
+const VS_SRC = `#version 300 es
+precision highp float;
+layout(location = 0) in vec2 a_pos;
+layout(location = 1) in vec2 a_uv;
+layout(location = 2) in vec4 a_color;
+uniform vec4 u_view;
+out vec2 v_uv;
+out vec4 v_color;
+void main() {
+  float nx = ((a_pos.x - u_view.x) / u_view.z) * 2.0 - 1.0;
+  float ny = 1.0 - ((a_pos.y - u_view.y) / u_view.w) * 2.0;
+  gl_Position = vec4(nx, ny, 0.0, 1.0);
+  v_uv = a_uv;
+  v_color = a_color;
+}
+`;
+
+const FS_SRC = `#version 300 es
+precision highp float;
+in vec2 v_uv;
+in vec4 v_color;
+uniform sampler2D u_tex;
+out vec4 outColor;
+void main() {
+  vec4 t = texture(u_tex, v_uv);
+  outColor = vec4(t.rgb * v_color.rgb, t.a * v_color.a);
+}
+`;
+
+// Depth-aware localized elastic shake + optional false-color depth heatmap shader
+const FS_DEPTH_IMG_SRC = `#version 300 es
+precision highp float;
+in vec2 v_uv;
+in vec4 v_color;
+uniform sampler2D u_tex;
+uniform sampler2D u_depthTex;
+uniform vec4 u_holeInfo;   // holeUvX, holeUvY, holeDepth, aspect
+uniform vec4 u_shakeInfo;  // shakeUvX, shakeUvY, pulse, focus
+uniform float u_heatmapAlpha;
+out vec4 outColor;
+
+vec3 turboColormap(float x) {
+  float t = clamp(x, 0.0, 1.0);
+  vec3 c0 = vec3(0.19, 0.07, 0.23);
+  vec3 c1 = vec3(0.14, 0.45, 0.88);
+  vec3 c2 = vec3(0.18, 0.80, 0.52);
+  vec3 c3 = vec3(0.95, 0.82, 0.22);
+  vec3 c4 = vec3(0.86, 0.19, 0.14);
+  if (t < 0.25) return mix(c0, c1, t * 4.0);
+  if (t < 0.50) return mix(c1, c2, (t - 0.25) * 4.0);
+  if (t < 0.75) return mix(c2, c3, (t - 0.50) * 4.0);
+  return mix(c3, c4, (t - 0.75) * 4.0);
+}
+
+void main() {
+  float d = texture(u_depthTex, v_uv).r;
+  float holeDepth = u_holeInfo.z;
+  float focus = clamp(u_shakeInfo.w, 0.0, 1.0);
+
+  // Isolate subject/foreground layer from far background
+  float depthBand = mix(0.32, 0.15, focus);
+  float depthMask = smoothstep(holeDepth - depthBand, holeDepth - depthBand * 0.18, d);
+
+  // Circular spatial elastic falloff around the emitter hole
+  vec2 rel = (v_uv - u_holeInfo.xy) * vec2(u_holeInfo.w, 1.0);
+  float dist = length(rel);
+  float radius = mix(0.95, 0.22, focus);
+  float spatialMask = exp(-(dist * dist) / max(0.004, radius * radius));
+
+  // Blend whole-subject depth shake with localized elastic jiggle around the hole
+  float weight = depthMask * mix(1.0, spatialMask, clamp(focus * 1.15, 0.0, 1.0));
+  float parallax = 0.72 + 0.56 * d;
+
+  // Radial pressure-pulse bulge centered on the hole
+  vec2 radialDir = dist > 0.001 ? (rel / dist) / vec2(u_holeInfo.w, 1.0) : vec2(0.0);
+  vec2 bulge = -radialDir * (u_shakeInfo.z * 0.022 * spatialMask * depthMask * smoothstep(0.0, 0.05, dist));
+
+  vec2 disp = -u_shakeInfo.xy * weight * parallax + bulge;
+  vec2 sampleUv = clamp(v_uv + disp, vec2(0.001), vec2(0.999));
+
+  // Guard against bleeding far background into foreground edges during strong displacement
+  float sampleD = texture(u_depthTex, sampleUv).r;
+  if (d > holeDepth - depthBand * 0.5 && sampleD < d - 0.22) {
+    sampleUv = mix(v_uv, sampleUv, 0.25);
+  }
+
+  vec4 col = texture(u_tex, sampleUv) * v_color;
+
+  if (u_heatmapAlpha > 0.001) {
+    vec3 heat = turboColormap(d);
+    // Draw subtle white contour line at the emitter hole's depth plane
+    float contour = 1.0 - smoothstep(0.006, 0.016, abs(d - holeDepth));
+    heat = mix(heat, vec3(1.0, 1.0, 1.0), contour * 0.85);
+    col.rgb = mix(col.rgb, heat, u_heatmapAlpha);
+  }
+
+  outColor = col;
+}
+`;
+
+// Volumetric 3D + depth-occluded particle batch shader
+const VS_DEPTH_PART_SRC = `#version 300 es
+precision highp float;
+layout(location = 0) in vec2 a_pos;
+layout(location = 1) in vec2 a_uv;
+layout(location = 2) in vec4 a_color;
+layout(location = 3) in vec3 a_extra; // localU, localV, partZ
+uniform vec4 u_view;
+out vec2 v_uv;
+out vec4 v_color;
+out vec3 v_extra;
+out vec2 v_worldPos;
+void main() {
+  float nx = ((a_pos.x - u_view.x) / u_view.z) * 2.0 - 1.0;
+  float ny = 1.0 - ((a_pos.y - u_view.y) / u_view.w) * 2.0;
+  gl_Position = vec4(nx, ny, 0.0, 1.0);
+  v_uv = a_uv;
+  v_color = a_color;
+  v_extra = a_extra;
+  v_worldPos = a_pos;
+}
+`;
+
+const FS_DEPTH_PART_SRC = `#version 300 es
+precision highp float;
+in vec2 v_uv;
+in vec4 v_color;
+in vec3 v_extra;
+in vec2 v_worldPos;
+uniform sampler2D u_tex;
+uniform sampler2D u_depthTex;
+uniform vec4 u_imgRect;     // imgX, imgY, imgW, imgH
+uniform vec4 u_depthParams; // occlusionOn, softness, volumetricStrength, hasDepthTex
+out vec4 outColor;
+
+void main() {
+  vec4 t = texture(u_tex, v_uv);
+  float alpha = t.a * v_color.a;
+  if (alpha <= 0.002) discard;
+
+  vec3 rgb = t.rgb * v_color.rgb;
+
+  // 1. 3D spherical volumetric puff lighting (soft top-left studio light + translucent rim)
+  float vol = u_depthParams.z;
+  if (vol > 0.001) {
+    vec2 p = v_extra.xy * 2.0 - 1.0;
+    float r2 = dot(p, p);
+    float nz = sqrt(max(0.0, 1.0 - min(1.0, r2)));
+    vec3 N = normalize(vec3(p.x, -p.y, nz + 0.35));
+    vec3 L = normalize(vec3(-0.45, 0.72, 0.68));
+    float ndl = clamp(dot(N, L) * 0.5 + 0.5, 0.0, 1.0);
+    vec3 shade = mix(vec3(0.64, 0.61, 0.52), vec3(1.20, 1.17, 1.07), ndl);
+    float rim = pow(1.0 - nz, 2.0) * 0.14;
+    rgb = mix(rgb, rgb * shade + vec3(rim), vol);
+  }
+
+  // 2. Scene depth occlusion & soft surface intersection feathering
+  if (u_depthParams.x > 0.5 && u_depthParams.w > 0.5) {
+    vec2 sceneUv = (v_worldPos - u_imgRect.xy) / max(u_imgRect.zw, vec2(1.0));
+    if (sceneUv.x >= 0.0 && sceneUv.x <= 1.0 && sceneUv.y >= 0.0 && sceneUv.y <= 1.0) {
+      float sceneD = texture(u_depthTex, sceneUv).r;
+      float partZ = v_extra.z;
+      float diff = partZ - sceneD;
+      float soft = max(0.008, u_depthParams.y);
+      float vis = smoothstep(-soft, soft, diff);
+      alpha *= vis;
+      if (alpha <= 0.002) discard;
+
+      // Ambient contact shadow where smoke hugs or emerges behind a body silhouette
+      float contact = 1.0 - smoothstep(0.0, soft * 3.0, abs(diff));
+      rgb *= 1.0 - contact * 0.24 * max(0.35, vol);
+    }
+  }
+
+  outColor = vec4(rgb, alpha);
+}
+`;
+
+/**
+ * Chroma-key background removal:
+ * Samples the bottom-left pixel (0, height - 1) and sets alpha = 0 for exact RGB matches
+ * while preserving any existing alpha channel.
+ */
+export function applyGmRemoveBack(source: HTMLImageElement | HTMLCanvasElement): HTMLCanvasElement {
+  const w = source instanceof HTMLImageElement ? source.naturalWidth : source.width;
+  const h = source instanceof HTMLImageElement ? source.naturalHeight : source.height;
+  const c = document.createElement('canvas');
+  c.width = w;
+  c.height = h;
+  const ctx = c.getContext('2d', { willReadFrequently: true })!;
+  ctx.drawImage(source, 0, 0);
+  const imgData = ctx.getImageData(0, 0, w, h);
+  const data = imgData.data;
+  const blIdx = (h - 1) * w * 4;
+  const keyR = data[blIdx];
+  const keyG = data[blIdx + 1];
+  const keyB = data[blIdx + 2];
+  const keyA = data[blIdx + 3];
+  if (keyA > 0) {
+    for (let i = 0; i < data.length; i += 4) {
+      if (data[i] === keyR && data[i + 1] === keyG && data[i + 2] === keyB) {
+        data[i + 3] = 0;
+      }
+    }
+    ctx.putImageData(imgData, 0, 0);
+  }
+  return c;
+}
+
+export function loadImage(url: string): Promise<HTMLImageElement> {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.onload = () => resolve(img);
+    img.onerror = () => reject(new Error(`Failed to load image: ${url}`));
+    img.src = url;
+  });
+}
+
+function sliceStrip(img: HTMLImageElement | HTMLCanvasElement, frames: number): HTMLCanvasElement[] {
+  const totalW = img instanceof HTMLImageElement ? img.naturalWidth : img.width;
+  const fh = img instanceof HTMLImageElement ? img.naturalHeight : img.height;
+  const fw = Math.floor(totalW / frames);
+  const result: HTMLCanvasElement[] = [];
+  for (let i = 0; i < frames; i++) {
+    const c = document.createElement('canvas');
+    c.width = fw;
+    c.height = fh;
+    const ctx = c.getContext('2d')!;
+    ctx.drawImage(img, i * fw, 0, fw, fh, 0, 0, fw, fh);
+    result.push(c);
+  }
+  return result;
+}
+
+export class StageRenderer {
+  readonly canvas: HTMLCanvasElement;
+  readonly gl: WebGL2RenderingContext | null;
+  readonly ctx2d: CanvasRenderingContext2D | null = null;
+  readonly isWebGL: boolean;
+
+  // Standard sprite batch pipeline
+  private program: WebGLProgram | null = null;
+  private vao: WebGLVertexArrayObject | null = null;
+  private vbo: WebGLBuffer | null = null;
+  private uViewLoc: WebGLUniformLocation | null = null;
+
+  // Depth-aware localized shake image pipeline
+  private depthImgProgram: WebGLProgram | null = null;
+  private uDepthImgViewLoc: WebGLUniformLocation | null = null;
+  private uDepthImgTexLoc: WebGLUniformLocation | null = null;
+  private uDepthImgDepthLoc: WebGLUniformLocation | null = null;
+  private uHoleInfoLoc: WebGLUniformLocation | null = null;
+  private uShakeInfoLoc: WebGLUniformLocation | null = null;
+  private uHeatmapAlphaLoc: WebGLUniformLocation | null = null;
+
+  // Depth-occluded 3D volumetric particle batch pipeline
+  private depthPartProgram: WebGLProgram | null = null;
+  private depthPartVao: WebGLVertexArrayObject | null = null;
+  private depthPartVbo: WebGLBuffer | null = null;
+  private uDpViewLoc: WebGLUniformLocation | null = null;
+  private uDpTexLoc: WebGLUniformLocation | null = null;
+  private uDpDepthLoc: WebGLUniformLocation | null = null;
+  private uDpImgRectLoc: WebGLUniformLocation | null = null;
+  private uDpParamsLoc: WebGLUniformLocation | null = null;
+  private dummyDepthTex: WebGLTexture | null = null;
+
+  private batchData = new Float32Array(MAX_QUADS * VERTS_PER_QUAD * FLOATS_PER_VERTEX);
+  private depthBatchData = new Float32Array(MAX_QUADS * VERTS_PER_QUAD * DEPTH_FLOATS_PER_VERTEX);
+  private quadCount = 0;
+  private depthQuadCount = 0;
+  private currentTex: WebGLTexture | null = null;
+  private currentAdditive = false;
+  private view: ViewRect = { x: 0, y: 0, w: 1024, h: 768 };
+
+  private textures = new Map<string, TextureAsset>();
+  private shapeTextures: (TextureAsset | null)[] = new Array(14).fill(null);
+
+  constructor(canvas: HTMLCanvasElement) {
+    this.canvas = canvas;
+    const gl = canvas.getContext('webgl2', {
+      alpha: false,
+      antialias: true,
+      premultipliedAlpha: false,
+      preserveDrawingBuffer: true,
+    });
+    if (gl) {
+      this.gl = gl;
+      this.isWebGL = true;
+      this.initGL(gl);
+    } else {
+      this.gl = null;
+      this.isWebGL = false;
+      this.ctx2d = canvas.getContext('2d');
+    }
+  }
+
+  private compileProgram(gl: WebGL2RenderingContext, vsSrc: string, fsSrc: string): WebGLProgram {
+    const compile = (type: number, src: string) => {
+      const s = gl.createShader(type)!;
+      gl.shaderSource(s, src);
+      gl.compileShader(s);
+      if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
+        throw new Error(gl.getShaderInfoLog(s) || 'Shader compile failed');
+      }
+      return s;
+    };
+    const prog = gl.createProgram()!;
+    gl.attachShader(prog, compile(gl.VERTEX_SHADER, vsSrc));
+    gl.attachShader(prog, compile(gl.FRAGMENT_SHADER, fsSrc));
+    gl.linkProgram(prog);
+    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+      throw new Error(gl.getProgramInfoLog(prog) || 'Program link failed');
+    }
+    return prog;
+  }
+
+  private initGL(gl: WebGL2RenderingContext): void {
+    // 1. Standard sprite batch program
+    this.program = this.compileProgram(gl, VS_SRC, FS_SRC);
+    this.uViewLoc = gl.getUniformLocation(this.program, 'u_view');
+
+    const vao = gl.createVertexArray()!;
+    gl.bindVertexArray(vao);
+    const vbo = gl.createBuffer()!;
+    gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+    gl.bufferData(gl.ARRAY_BUFFER, this.batchData.byteLength, gl.DYNAMIC_DRAW);
+
+    const stride = FLOATS_PER_VERTEX * 4;
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 2, gl.FLOAT, false, stride, 0);
+    gl.enableVertexAttribArray(1);
+    gl.vertexAttribPointer(1, 2, gl.FLOAT, false, stride, 8);
+    gl.enableVertexAttribArray(2);
+    gl.vertexAttribPointer(2, 4, gl.FLOAT, false, stride, 16);
+    gl.bindVertexArray(null);
+    this.vao = vao;
+    this.vbo = vbo;
+
+    // 2. Depth-aware localized shake image program (reuses standard VAO/VBO)
+    this.depthImgProgram = this.compileProgram(gl, VS_SRC, FS_DEPTH_IMG_SRC);
+    this.uDepthImgViewLoc = gl.getUniformLocation(this.depthImgProgram, 'u_view');
+    this.uDepthImgTexLoc = gl.getUniformLocation(this.depthImgProgram, 'u_tex');
+    this.uDepthImgDepthLoc = gl.getUniformLocation(this.depthImgProgram, 'u_depthTex');
+    this.uHoleInfoLoc = gl.getUniformLocation(this.depthImgProgram, 'u_holeInfo');
+    this.uShakeInfoLoc = gl.getUniformLocation(this.depthImgProgram, 'u_shakeInfo');
+    this.uHeatmapAlphaLoc = gl.getUniformLocation(this.depthImgProgram, 'u_heatmapAlpha');
+
+    // 3. Depth-occluded 3D volumetric particle program
+    this.depthPartProgram = this.compileProgram(gl, VS_DEPTH_PART_SRC, FS_DEPTH_PART_SRC);
+    this.uDpViewLoc = gl.getUniformLocation(this.depthPartProgram, 'u_view');
+    this.uDpTexLoc = gl.getUniformLocation(this.depthPartProgram, 'u_tex');
+    this.uDpDepthLoc = gl.getUniformLocation(this.depthPartProgram, 'u_depthTex');
+    this.uDpImgRectLoc = gl.getUniformLocation(this.depthPartProgram, 'u_imgRect');
+    this.uDpParamsLoc = gl.getUniformLocation(this.depthPartProgram, 'u_depthParams');
+
+    const dpVao = gl.createVertexArray()!;
+    gl.bindVertexArray(dpVao);
+    const dpVbo = gl.createBuffer()!;
+    gl.bindBuffer(gl.ARRAY_BUFFER, dpVbo);
+    gl.bufferData(gl.ARRAY_BUFFER, this.depthBatchData.byteLength, gl.DYNAMIC_DRAW);
+
+    const dpStride = DEPTH_FLOATS_PER_VERTEX * 4;
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 2, gl.FLOAT, false, dpStride, 0);
+    gl.enableVertexAttribArray(1);
+    gl.vertexAttribPointer(1, 2, gl.FLOAT, false, dpStride, 8);
+    gl.enableVertexAttribArray(2);
+    gl.vertexAttribPointer(2, 4, gl.FLOAT, false, dpStride, 16);
+    gl.enableVertexAttribArray(3);
+    gl.vertexAttribPointer(3, 3, gl.FLOAT, false, dpStride, 32);
+    gl.bindVertexArray(null);
+    this.depthPartVao = dpVao;
+    this.depthPartVbo = dpVbo;
+
+    // 1x1 dummy depth texture (0.0) so sampler unit 1 is always valid
+    this.dummyDepthTex = this.createDepthTexture({
+      data: new Uint8Array([0]),
+      width: 1,
+      height: 1,
+      backend: 'cache',
+      elapsedMs: 0,
+    });
+
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+  }
+
+  /** Uploads a single-channel 0..255 DepthMapData as an R8 linear-filtered WebGL2 texture. */
+  createDepthTexture(map: DepthMapData): WebGLTexture | null {
+    const gl = this.gl;
+    if (!gl) return null;
+    const tex = gl.createTexture()!;
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, map.width, map.height, 0, gl.RED, gl.UNSIGNED_BYTE, map.data);
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
+    return tex;
+  }
+
+  deleteDepthTexture(tex: WebGLTexture | null): void {
+    if (this.gl && tex) this.gl.deleteTexture(tex);
+  }
+
+  private uploadTexture(src: HTMLImageElement | HTMLCanvasElement): WebGLTexture | null {
+    const gl = this.gl;
+    if (!gl) return null;
+    const tex = gl.createTexture()!;
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, 0);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, src);
+    return tex;
+  }
+
+  registerImage(
+    key: string,
+    source: HTMLImageElement | HTMLCanvasElement,
+    originX = 0,
+    originY = 0,
+  ): TextureAsset {
+    const prev = this.textures.get(key);
+    if (prev) this.disposeAsset(prev);
+    const w = source instanceof HTMLImageElement ? source.naturalWidth : source.width;
+    const h = source instanceof HTMLImageElement ? source.naturalHeight : source.height;
+    const asset: TextureAsset = {
+      key,
+      glTex: this.uploadTexture(source),
+      source,
+      width: w,
+      height: h,
+      originX,
+      originY,
+    };
+    this.textures.set(key, asset);
+    return asset;
+  }
+
+  registerStrip(
+    key: string,
+    img: HTMLImageElement | HTMLCanvasElement,
+    frames: number,
+    originX: number,
+    originY: number,
+  ): TextureAsset {
+    const prev = this.textures.get(key);
+    if (prev) this.disposeAsset(prev);
+    const canvases = sliceStrip(img, frames);
+    const subFrames: TextureAsset[] = canvases.map((c, idx) => ({
+      key: `${key}#${idx}`,
+      glTex: this.uploadTexture(c),
+      source: c,
+      width: c.width,
+      height: c.height,
+      originX,
+      originY,
+    }));
+    const root: TextureAsset = {
+      key,
+      glTex: subFrames[0]?.glTex ?? null,
+      source: canvases[0],
+      width: canvases[0].width,
+      height: canvases[0].height,
+      originX,
+      originY,
+      subFrames,
+    };
+    this.textures.set(key, root);
+    return root;
+  }
+
+  private disposeAsset(asset: TextureAsset): void {
+    const gl = this.gl;
+    if (!gl) return;
+    if (asset.subFrames) {
+      for (const sf of asset.subFrames) {
+        if (sf.glTex) gl.deleteTexture(sf.glTex);
+      }
+    } else if (asset.glTex) {
+      gl.deleteTexture(asset.glTex);
+    }
+  }
+
+  getTexture(key: string): TextureAsset | undefined {
+    return this.textures.get(key);
+  }
+
+  deleteTexture(key: string): void {
+    const prev = this.textures.get(key);
+    if (!prev) return;
+    this.disposeAsset(prev);
+    this.textures.delete(key);
+  }
+
+  async loadEngineAssets(): Promise<void> {
+    // 1. Pack all 14 built-in 64x64 particle shapes into ONE 512x512 WebGL2 atlas
+    const shapeImgs = await Promise.all(PT_SHAPE_FILES.map((url) => loadImage(url)));
+    const ATLAS_SIZE = 512;
+    const CELL = 68;
+    const PAD = 2;
+    const atlasCanvas = document.createElement('canvas');
+    atlasCanvas.width = ATLAS_SIZE;
+    atlasCanvas.height = ATLAS_SIZE;
+    const actx = atlasCanvas.getContext('2d')!;
+    actx.clearRect(0, 0, ATLAS_SIZE, ATLAS_SIZE);
+
+    for (let idx = 0; idx < shapeImgs.length; idx++) {
+      const col = idx % 4;
+      const row = Math.floor(idx / 4);
+      actx.drawImage(shapeImgs[idx], col * CELL + PAD, row * CELL + PAD);
+    }
+    const atlasGlTex = this.uploadTexture(atlasCanvas);
+
+    for (let idx = 0; idx < shapeImgs.length; idx++) {
+      const col = idx % 4;
+      const row = Math.floor(idx / 4);
+      const img = shapeImgs[idx];
+      const asset: TextureAsset = {
+        key: `pt_shape_${idx}`,
+        glTex: atlasGlTex,
+        source: img,
+        width: img.naturalWidth,
+        height: img.naturalHeight,
+        originX: 32,
+        originY: 32,
+        u0: (col * CELL + PAD) / ATLAS_SIZE,
+        v0: (row * CELL + PAD) / ATLAS_SIZE,
+        u1: (col * CELL + PAD + 64) / ATLAS_SIZE,
+        v1: (row * CELL + PAD + 64) / ATLAS_SIZE,
+      };
+      this.textures.set(asset.key, asset);
+      this.shapeTextures[idx] = asset;
+    }
+
+    // 2. Generate clean minimalist emitter crosshair rings
+    const makeRingCanvas = (strokeColor: string, accentColor: string): HTMLCanvasElement => {
+      const c = document.createElement('canvas');
+      c.width = 64;
+      c.height = 64;
+      const ctx = c.getContext('2d')!;
+      ctx.translate(32, 32);
+      // Dark outer halo for contrast on bright images
+      ctx.strokeStyle = 'rgba(0, 0, 0, 0.55)';
+      ctx.lineWidth = 4;
+      ctx.beginPath();
+      ctx.arc(0, 0, 16, 0, Math.PI * 2);
+      ctx.stroke();
+      // Crisp colored ring
+      ctx.strokeStyle = strokeColor;
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(0, 0, 16, 0, Math.PI * 2);
+      ctx.stroke();
+      // 4 short crosshair ticks
+      ctx.beginPath();
+      ctx.moveTo(0, -24); ctx.lineTo(0, -12);
+      ctx.moveTo(0, 12); ctx.lineTo(0, 24);
+      ctx.moveTo(-24, 0); ctx.lineTo(-12, 0);
+      ctx.moveTo(12, 0); ctx.lineTo(24, 0);
+      ctx.stroke();
+      // Center dot
+      ctx.fillStyle = accentColor;
+      ctx.beginPath();
+      ctx.arc(0, 0, 3.2, 0, Math.PI * 2);
+      ctx.fill();
+      return c;
+    };
+    this.registerImage('marker_primary', makeRingCanvas('#38bdf8', '#ffffff'), 32, 32);
+    this.registerImage('marker_extra', makeRingCanvas('#f59e0b', '#fef3c7'), 32, 32);
+
+    // 3. Procedural 10-frame heart particle strips (replacing legacy game_sprites)
+    const makeHeartStrip = (multi: boolean): HTMLCanvasElement => {
+      const frames = 10;
+      const cell = 64;
+      const strip = document.createElement('canvas');
+      strip.width = cell * frames;
+      strip.height = cell;
+      const ctx = strip.getContext('2d')!;
+
+      const drawHeart = (cx: number, cy: number, size: number, fill: string, alpha: number) => {
+        ctx.save();
+        ctx.translate(cx, cy);
+        ctx.scale(size, size);
+        ctx.globalAlpha = alpha;
+        ctx.fillStyle = fill;
+        ctx.beginPath();
+        ctx.moveTo(0, 0.35);
+        ctx.bezierCurveTo(-0.55, -0.1, -1.0, -0.55, -0.5, -0.95);
+        ctx.bezierCurveTo(-0.15, -1.2, 0, -0.82, 0, -0.62);
+        ctx.bezierCurveTo(0, -0.82, 0.15, -1.2, 0.5, -0.95);
+        ctx.bezierCurveTo(1.0, -0.55, 0.55, -0.1, 0, 0.35);
+        ctx.closePath();
+        ctx.fill();
+        ctx.restore();
+      };
+
+      for (let f = 0; f < frames; f++) {
+        const phase = (f / frames) * Math.PI * 2;
+        const ox = f * cell + cell / 2;
+        const oy = cell / 2 + 4;
+        const pulse = 1 + 0.12 * Math.sin(phase);
+        if (!multi) {
+          drawHeart(ox, oy, 20 * pulse, '#ff7aa2', 0.95);
+          drawHeart(ox - 4, oy - 6, 6 * pulse, '#ffd6e5', 0.55);
+        } else {
+          drawHeart(ox - 10, oy + 4, 12 * pulse, '#ff7aa2', 0.92);
+          drawHeart(ox + 10, oy - 4, 10 * (2 - pulse), '#ffa6c1', 0.88);
+          drawHeart(ox, oy - 12, 8 * pulse, '#ffd1e0', 0.85);
+        }
+      }
+      return strip;
+    };
+    this.registerStrip('spr_part_heart', makeHeartStrip(false), 10, 32, 32);
+    this.registerStrip('spr_part_hearts', makeHeartStrip(true), 10, 32, 32);
+    // Note: mouse_image is intentionally NOT bundled; users must upload their own image to use it.
+  }
+
+  resize(width: number, height: number): void {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const pw = Math.max(1, Math.floor(width * dpr));
+    const ph = Math.max(1, Math.floor(height * dpr));
+    if (this.canvas.width !== pw || this.canvas.height !== ph) {
+      this.canvas.width = pw;
+      this.canvas.height = ph;
+    }
+  }
+
+  setView(view: ViewRect): void {
+    this.view = view;
+  }
+
+  beginFrame(view: ViewRect): void {
+    this.view = view;
+    this.quadCount = 0;
+    this.depthQuadCount = 0;
+    this.currentTex = null;
+    this.currentAdditive = false;
+
+    if (this.gl) {
+      const gl = this.gl;
+      gl.viewport(0, 0, this.canvas.width, this.canvas.height);
+      gl.clearColor(GM.DEFAULT_BG_COLOR[0], GM.DEFAULT_BG_COLOR[1], GM.DEFAULT_BG_COLOR[2], 1.0);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+      gl.useProgram(this.program);
+      gl.uniform4f(this.uViewLoc, view.x, view.y, view.w, view.h);
+      gl.bindVertexArray(this.vao);
+      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+    } else if (this.ctx2d) {
+      const ctx = this.ctx2d;
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.fillStyle = '#12151e';
+      ctx.fillRect(0, 0, this.canvas.width, this.canvas.height);
+      const sx = this.canvas.width / view.w;
+      const sy = this.canvas.height / view.h;
+      ctx.setTransform(sx, 0, 0, sy, -view.x * sx, -view.y * sy);
+    }
+  }
+
+  flush(): void {
+    if (!this.gl || this.quadCount === 0 || !this.currentTex) return;
+    const gl = this.gl;
+    gl.useProgram(this.program);
+    gl.uniform4f(this.uViewLoc, this.view.x, this.view.y, this.view.w, this.view.h);
+    gl.bindVertexArray(this.vao);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, this.currentTex);
+    gl.blendFunc(gl.SRC_ALPHA, this.currentAdditive ? gl.ONE : gl.ONE_MINUS_SRC_ALPHA);
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.vbo);
+    const floatCount = this.quadCount * VERTS_PER_QUAD * FLOATS_PER_VERTEX;
+    gl.bufferSubData(gl.ARRAY_BUFFER, 0, this.batchData.subarray(0, floatCount));
+    gl.drawArrays(gl.TRIANGLES, 0, this.quadCount * VERTS_PER_QUAD);
+    this.quadCount = 0;
+  }
+
+  /** Draws the main image using the depth-aware localized elastic shake & optional heatmap shader. */
+  drawDepthImage(asset: TextureAsset, x: number, y: number, params: DepthImageShakeParams): void {
+    if (!this.gl || !asset.glTex || !this.depthImgProgram) {
+      this.drawSprite(asset, x, y, 1, 1, 0, 1, 1, 1, 1, false);
+      return;
+    }
+    this.flush();
+    const gl = this.gl;
+
+    const x0 = x - asset.originX;
+    const y0 = y - asset.originY;
+    const x1 = x0 + asset.width;
+    const y1 = y0 + asset.height;
+
+    const d = this.batchData;
+    let o = 0;
+    d[o++] = x0; d[o++] = y0; d[o++] = 0; d[o++] = 0; d[o++] = 1; d[o++] = 1; d[o++] = 1; d[o++] = 1;
+    d[o++] = x1; d[o++] = y0; d[o++] = 1; d[o++] = 0; d[o++] = 1; d[o++] = 1; d[o++] = 1; d[o++] = 1;
+    d[o++] = x1; d[o++] = y1; d[o++] = 1; d[o++] = 1; d[o++] = 1; d[o++] = 1; d[o++] = 1; d[o++] = 1;
+    d[o++] = x0; d[o++] = y0; d[o++] = 0; d[o++] = 0; d[o++] = 1; d[o++] = 1; d[o++] = 1; d[o++] = 1;
+    d[o++] = x1; d[o++] = y1; d[o++] = 1; d[o++] = 1; d[o++] = 1; d[o++] = 1; d[o++] = 1; d[o++] = 1;
+    d[o++] = x0; d[o++] = y1; d[o++] = 0; d[o++] = 1; d[o++] = 1; d[o++] = 1; d[o++] = 1; d[o++] = 1;
+
+    gl.useProgram(this.depthImgProgram);
+    gl.uniform4f(this.uDepthImgViewLoc, this.view.x, this.view.y, this.view.w, this.view.h);
+    gl.uniform1i(this.uDepthImgTexLoc, 0);
+    gl.uniform1i(this.uDepthImgDepthLoc, 1);
+    gl.uniform4f(
+      this.uHoleInfoLoc,
+      params.holeUvX,
+      params.holeUvY,
+      params.holeDepth,
+      asset.width / Math.max(1, asset.height),
+    );
+    gl.uniform4f(
+      this.uShakeInfoLoc,
+      params.shakeUvX,
+      params.shakeUvY,
+      params.pulse,
+      params.focus,
+    );
+    gl.uniform1f(this.uHeatmapAlphaLoc, params.heatmapAlpha);
+
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, asset.glTex);
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, params.depthTex);
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+
+    gl.bindVertexArray(this.vao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.vbo);
+    gl.bufferSubData(gl.ARRAY_BUFFER, 0, this.batchData.subarray(0, VERTS_PER_QUAD * FLOATS_PER_VERTEX));
+    gl.drawArrays(gl.TRIANGLES, 0, VERTS_PER_QUAD);
+
+    // Restore standard pipeline state
+    gl.activeTexture(gl.TEXTURE0);
+    gl.useProgram(this.program);
+    this.currentTex = null;
+  }
+
+  drawSprite(
+    asset: TextureAsset,
+    x: number,
+    y: number,
+    xscale = 1,
+    yscale = 1,
+    angleDeg = 0,
+    r = 1,
+    g = 1,
+    b = 1,
+    a = 1,
+    additive = false,
+  ): void {
+    if (a <= 0.0005 || xscale === 0 || yscale === 0) return;
+
+    if (this.gl) {
+      const tex = asset.glTex;
+      if (!tex) return;
+      if (this.currentTex !== tex || this.currentAdditive !== additive || this.quadCount >= MAX_QUADS) {
+        this.flush();
+        this.currentTex = tex;
+        this.currentAdditive = additive;
+      }
+
+      const x0 = -asset.originX * xscale;
+      const y0 = -asset.originY * yscale;
+      const x1 = (asset.width - asset.originX) * xscale;
+      const y1 = (asset.height - asset.originY) * yscale;
+
+      let p0x: number, p0y: number, p1x: number, p1y: number;
+      let p2x: number, p2y: number, p3x: number, p3y: number;
+
+      if (angleDeg === 0) {
+        p0x = x + x0; p0y = y + y0;
+        p1x = x + x1; p1y = y + y0;
+        p2x = x + x1; p2y = y + y1;
+        p3x = x + x0; p3y = y + y1;
+      } else {
+        const rad = angleDeg * (Math.PI / 180);
+        const c = Math.cos(rad);
+        const s = Math.sin(rad);
+        p0x = x + x0 * c + y0 * s; p0y = y - x0 * s + y0 * c;
+        p1x = x + x1 * c + y0 * s; p1y = y - x1 * s + y0 * c;
+        p2x = x + x1 * c + y1 * s; p2y = y - x1 * s + y1 * c;
+        p3x = x + x0 * c + y1 * s; p3y = y - x0 * s + y1 * c;
+      }
+
+      const d = this.batchData;
+      const u0 = asset.u0 ?? 0;
+      const v0 = asset.v0 ?? 0;
+      const u1 = asset.u1 ?? 1;
+      const v1 = asset.v1 ?? 1;
+      let o = this.quadCount * VERTS_PER_QUAD * FLOATS_PER_VERTEX;
+      d[o++] = p0x; d[o++] = p0y; d[o++] = u0; d[o++] = v0; d[o++] = r; d[o++] = g; d[o++] = b; d[o++] = a;
+      d[o++] = p1x; d[o++] = p1y; d[o++] = u1; d[o++] = v0; d[o++] = r; d[o++] = g; d[o++] = b; d[o++] = a;
+      d[o++] = p2x; d[o++] = p2y; d[o++] = u1; d[o++] = v1; d[o++] = r; d[o++] = g; d[o++] = b; d[o++] = a;
+      d[o++] = p0x; d[o++] = p0y; d[o++] = u0; d[o++] = v0; d[o++] = r; d[o++] = g; d[o++] = b; d[o++] = a;
+      d[o++] = p2x; d[o++] = p2y; d[o++] = u1; d[o++] = v1; d[o++] = r; d[o++] = g; d[o++] = b; d[o++] = a;
+      d[o++] = p3x; d[o++] = p3y; d[o++] = u0; d[o++] = v1; d[o++] = r; d[o++] = g; d[o++] = b; d[o++] = a;
+
+      this.quadCount++;
+    } else if (this.ctx2d) {
+      const ctx = this.ctx2d;
+      ctx.save();
+      ctx.globalAlpha = a;
+      ctx.globalCompositeOperation = additive ? 'lighter' : 'source-over';
+      ctx.translate(x, y);
+      if (angleDeg !== 0) ctx.rotate(-angleDeg * (Math.PI / 180));
+      ctx.scale(xscale, yscale);
+      ctx.drawImage(asset.source, -asset.originX, -asset.originY);
+      ctx.restore();
+    }
+  }
+
+  private flushDepthParticles(opts: DepthParticleRenderOptions): void {
+    if (!this.gl || this.depthQuadCount === 0 || !this.currentTex || !this.depthPartProgram) return;
+    const gl = this.gl;
+    gl.useProgram(this.depthPartProgram);
+    gl.uniform4f(this.uDpViewLoc, this.view.x, this.view.y, this.view.w, this.view.h);
+    gl.uniform1i(this.uDpTexLoc, 0);
+    gl.uniform1i(this.uDpDepthLoc, 1);
+    gl.uniform4f(this.uDpImgRectLoc, opts.imgX, opts.imgY, opts.imgW, opts.imgH);
+    gl.uniform4f(
+      this.uDpParamsLoc,
+      opts.occlusionEnabled ? 1.0 : 0.0,
+      opts.occlusionSoftness,
+      opts.volumetricStrength,
+      opts.depthTex ? 1.0 : 0.0,
+    );
+
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, this.currentTex);
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, opts.depthTex ?? this.dummyDepthTex);
+    gl.blendFunc(gl.SRC_ALPHA, this.currentAdditive ? gl.ONE : gl.ONE_MINUS_SRC_ALPHA);
+
+    gl.bindVertexArray(this.depthPartVao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.depthPartVbo);
+    const floatCount = this.depthQuadCount * VERTS_PER_QUAD * DEPTH_FLOATS_PER_VERTEX;
+    gl.bufferSubData(gl.ARRAY_BUFFER, 0, this.depthBatchData.subarray(0, floatCount));
+    gl.drawArrays(gl.TRIANGLES, 0, this.depthQuadCount * VERTS_PER_QUAD);
+    this.depthQuadCount = 0;
+  }
+
+  /** Renders an entire PartSystem with frustum culling, global scale, and optional 3D depth occlusion & shading. */
+  drawPartSystem(
+    ps: PartSystem,
+    sizeScale = 1.0,
+    alphaScale = 1.0,
+    depthOpts?: DepthParticleRenderOptions,
+  ): void {
+    const list = ps.particles;
+    const len = list.length;
+    if (len === 0 || sizeScale <= 0.001 || alphaScale <= 0.001) return;
+
+    const useDepthShader = Boolean(
+      this.gl &&
+        this.depthPartProgram &&
+        depthOpts &&
+        ((depthOpts.occlusionEnabled && depthOpts.depthTex) || depthOpts.volumetricStrength > 0.001),
+    );
+    if (useDepthShader) {
+      this.flush();
+      this.currentTex = null;
+      this.depthQuadCount = 0;
+    }
+
+    const start = ps.drawOrder ? 0 : len - 1;
+    const end = ps.drawOrder ? len : -1;
+    const step = ps.drawOrder ? 1 : -1;
+
+    const vx0 = this.view.x;
+    const vy0 = this.view.y;
+    const vx1 = vx0 + this.view.w;
+    const vy1 = vy0 + this.view.h;
+
+    const perspStr = depthOpts?.perspectiveStrength ?? 0;
+    const refDepth = depthOpts?.refDepth ?? 0.5;
+
+    for (let i = start; i !== end; i += step) {
+      const p = list[i];
+      if (!p.alive || p.life <= 0) continue;
+      const alpha = Math.max(0, Math.min(1, p.alpha * alphaScale));
+      if (alpha <= 0.002) continue;
+
+      const t = ps.registry.get(p.typeId);
+      if (!t) continue;
+
+      let effSize = p.size;
+      if (t.sizeWiggle !== 0) {
+        effSize += gmTriWave(p.age + p.seed, 16) * t.sizeWiggle;
+      }
+      if (effSize <= 0) continue;
+
+      // Subtle 3D perspective size modulation based on particle Z relative to hole depth
+      const perspScale = perspStr > 0 ? Math.max(0.45, Math.min(1.8, 1 + (p.z - refDepth) * perspStr * 1.4)) : 1.0;
+
+      let asset: TextureAsset | null = null;
+      if (t.spriteKey) {
+        const spr = this.textures.get(t.spriteKey);
+        if (spr) {
+          if (spr.subFrames && spr.subFrames.length > 0) {
+            const subCount = spr.subFrames.length;
+            let subIdx: number;
+            if (!t.spriteAnimate) {
+              subIdx = p.startSub;
+            } else if (!t.spriteStretch) {
+              subIdx = p.startSub + p.age;
+            } else {
+              subIdx = p.startSub + Math.floor((subCount * p.age) / p.life);
+            }
+            asset = spr.subFrames[((subIdx % subCount) + subCount) % subCount];
+          } else {
+            asset = spr;
+          }
+        }
+      } else {
+        asset = this.shapeTextures[t.shape] ?? null;
+      }
+      if (!asset) continue;
+
+      const sx = effSize * t.xscale * sizeScale * perspScale;
+      const sy = effSize * t.yscale * sizeScale * perspScale;
+      const px = p.x + ps.x;
+      const py = p.y + ps.y;
+
+      const boundR = Math.max(asset.width, asset.height) * Math.max(Math.abs(sx), Math.abs(sy)) * 0.72;
+      if (px + boundR < vx0 || px - boundR > vx1 || py + boundR < vy0 || py - boundR > vy1) {
+        continue;
+      }
+
+      let effAng = p.ang;
+      if (t.angRelative) effAng += p.dir;
+      if (t.angWiggle !== 0) {
+        effAng += gmTriWave(p.age + p.seed * 2, 16) * t.angWiggle;
+      }
+
+      if (useDepthShader && depthOpts) {
+        const tex = asset.glTex;
+        if (!tex) continue;
+        if (this.currentTex !== tex || this.currentAdditive !== t.additive || this.depthQuadCount >= MAX_QUADS) {
+          this.flushDepthParticles(depthOpts);
+          this.currentTex = tex;
+          this.currentAdditive = t.additive;
+        }
+
+        const x0 = -asset.originX * sx;
+        const y0 = -asset.originY * sy;
+        const x1 = (asset.width - asset.originX) * sx;
+        const y1 = (asset.height - asset.originY) * sy;
+
+        let p0x: number, p0y: number, p1x: number, p1y: number;
+        let p2x: number, p2y: number, p3x: number, p3y: number;
+        if (effAng === 0) {
+          p0x = px + x0; p0y = py + y0;
+          p1x = px + x1; p1y = py + y0;
+          p2x = px + x1; p2y = py + y1;
+          p3x = px + x0; p3y = py + y1;
+        } else {
+          const rad = effAng * (Math.PI / 180);
+          const c = Math.cos(rad);
+          const s = Math.sin(rad);
+          p0x = px + x0 * c + y0 * s; p0y = py - x0 * s + y0 * c;
+          p1x = px + x1 * c + y0 * s; p1y = py - x1 * s + y0 * c;
+          p2x = px + x1 * c + y1 * s; p2y = py - x1 * s + y1 * c;
+          p3x = px + x0 * c + y1 * s; p3y = py - x0 * s + y1 * c;
+        }
+
+        const d = this.depthBatchData;
+        const u0 = asset.u0 ?? 0;
+        const v0 = asset.v0 ?? 0;
+        const u1 = asset.u1 ?? 1;
+        const v1 = asset.v1 ?? 1;
+        const r = p.r / 255;
+        const g = p.g / 255;
+        const b = p.b / 255;
+        const pz = p.z;
+        let o = this.depthQuadCount * VERTS_PER_QUAD * DEPTH_FLOATS_PER_VERTEX;
+        // Tri 1: p0(0,0), p1(1,0), p2(1,1)
+        d[o++] = p0x; d[o++] = p0y; d[o++] = u0; d[o++] = v0; d[o++] = r; d[o++] = g; d[o++] = b; d[o++] = alpha; d[o++] = 0; d[o++] = 0; d[o++] = pz;
+        d[o++] = p1x; d[o++] = p1y; d[o++] = u1; d[o++] = v0; d[o++] = r; d[o++] = g; d[o++] = b; d[o++] = alpha; d[o++] = 1; d[o++] = 0; d[o++] = pz;
+        d[o++] = p2x; d[o++] = p2y; d[o++] = u1; d[o++] = v1; d[o++] = r; d[o++] = g; d[o++] = b; d[o++] = alpha; d[o++] = 1; d[o++] = 1; d[o++] = pz;
+        // Tri 2: p0(0,0), p2(1,1), p3(0,1)
+        d[o++] = p0x; d[o++] = p0y; d[o++] = u0; d[o++] = v0; d[o++] = r; d[o++] = g; d[o++] = b; d[o++] = alpha; d[o++] = 0; d[o++] = 0; d[o++] = pz;
+        d[o++] = p2x; d[o++] = p2y; d[o++] = u1; d[o++] = v1; d[o++] = r; d[o++] = g; d[o++] = b; d[o++] = alpha; d[o++] = 1; d[o++] = 1; d[o++] = pz;
+        d[o++] = p3x; d[o++] = p3y; d[o++] = u0; d[o++] = v1; d[o++] = r; d[o++] = g; d[o++] = b; d[o++] = alpha; d[o++] = 0; d[o++] = 1; d[o++] = pz;
+        this.depthQuadCount++;
+      } else {
+        this.drawSprite(
+          asset,
+          px,
+          py,
+          sx,
+          sy,
+          effAng,
+          p.r / 255,
+          p.g / 255,
+          p.b / 255,
+          alpha,
+          t.additive,
+        );
+      }
+    }
+
+    if (useDepthShader && depthOpts) {
+      this.flushDepthParticles(depthOpts);
+      if (this.gl) {
+        this.gl.activeTexture(this.gl.TEXTURE0);
+        this.gl.useProgram(this.program);
+        this.gl.bindVertexArray(this.vao);
+      }
+      this.currentTex = null;
+    }
+  }
+
+  endFrame(): void {
+    this.flush();
+    if (this.gl) {
+      this.gl.bindVertexArray(null);
+    }
+  }
+
+  /** Converts client (CSS pixel) coordinates on the canvas into stage world coordinates. */
+  clientToWorld(clientX: number, clientY: number): { x: number; y: number } {
+    const rect = this.canvas.getBoundingClientRect();
+    const nx = (clientX - rect.left) / Math.max(1, rect.width);
+    const ny = (clientY - rect.top) / Math.max(1, rect.height);
+    return {
+      x: this.view.x + nx * this.view.w,
+      y: this.view.y + ny * this.view.h,
+    };
+  }
+}

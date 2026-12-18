@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover"
+    />
+    <title>Fart Studio · 气体特效工坊</title>
+  </head>
+  <body>
+    <div id="app">
+      <header id="topbar"></header>
+      <main id="stage-wrap">
+        <canvas id="stage"></canvas>
+        <div id="hole-banner" class="hole-banner hidden"></div>
+        <div id="osd-layer"></div>
+      </main>
+      <footer id="statusbar"></footer>
+      <nav id="mobile-dock"></nav>
+      <div id="drop-overlay" class="hidden">
+        <div class="drop-box">松开即可添加图片或音频文件</div>
+      </div>
+      <div id="modal-root"></div>
+    </div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
