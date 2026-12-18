@@ -181,6 +181,7 @@ export class TopBarUI {
           { label: '画面抖动：水平抖动', checked: c.shakable === 2, onClick: () => c.setShakeMode(2) },
           { label: '画面抖动：弹跳缩放', checked: c.shakable === 3, onClick: () => c.setShakeMode(3) },
           { label: '画面抖动：随机震颤', checked: c.shakable === 4, onClick: () => c.setShakeMode(4) },
+          { label: '抖动详细设置（强度/频率/局部）...', onClick: () => d.openShakeDialog() },
           { type: 'sep' },
           { label: '放大画面', shortcut: 'Ctrl+滚轮', onClick: () => c.setZoom(c.imgScale + 0.3) },
           { label: '缩小画面', onClick: () => c.setZoom(c.imgScale - 0.3) },
@@ -405,6 +406,7 @@ export class TopBarUI {
 
     // Group 4: Shake & 3D Depth
     this.tbShakeBtn = makeTbBtn('抖动: 关闭', '点击切换画面抖动方式 (W)', () => this.ctrl.cycleShakeMode());
+    const shakeCfgBtn = makeTbBtn('⚙', '抖动详细设置（强度/频率/局部弹性）', () => this.dialogs.openShakeDialog(), 'icon-only');
     this.tbDepthBtn = makeTbBtn('3D深度', 'AI 深度分析、局部弹性抖动与遮挡 (D)', () => this.dialogs.openDepthStudio());
 
     const applyDepthOffset = (val: number) => {
@@ -460,6 +462,7 @@ export class TopBarUI {
       paramBtn,
       makeSep(),
       this.tbShakeBtn,
+      shakeCfgBtn,
       this.tbDepthBtn,
       this.tbDepthOffsetWrap,
       makeSep(),

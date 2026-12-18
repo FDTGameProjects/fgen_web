@@ -763,6 +763,149 @@ export class DialogManager {
     this.openCard('画面与性能设置', wrap, 500);
   }
 
+  // ==================== 5b. Dedicated Shake Settings Dialog ====================
+  openShakeDialog(): void {
+    const c = this.ctrl;
+    const ds = c.depthSettings;
+    const wrap = document.createElement('div');
+    wrap.className = 'form-stack';
+
+    const modeTitle = document.createElement('div');
+    modeTitle.className = 'section-mini-title';
+    modeTitle.textContent = '抖动模式';
+    wrap.appendChild(modeTitle);
+
+    const modeChips = document.createElement('div');
+    modeChips.className = 'quick-chip-row';
+    SHAKE_MODE_NAMES.forEach((name, idx) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'quick-chip-btn' + (c.shakable === idx ? ' active' : '');
+      btn.textContent = name;
+      btn.onclick = () => {
+        c.setShakeMode(idx as 0 | 1 | 2 | 3 | 4);
+        this.openShakeDialog();
+      };
+      modeChips.appendChild(btn);
+    });
+    wrap.appendChild(modeChips);
+
+    this.addSettingRow(
+      wrap,
+      '抖动强度',
+      this.makeRange(c.ini.shake, 0, 50, 1, (v) => {
+        c.ini.shake = v;
+        c.saveConfig();
+      }).box,
+    );
+    this.addSettingRow(
+      wrap,
+      '抖动频率',
+      this.makeRange(
+        c.ini.shakeSpeed,
+        0.1,
+        1.99,
+        0.05,
+        (v) => {
+          c.ini.shakeSpeed = v;
+          c.saveConfig();
+        },
+        (v) => v.toFixed(2),
+      ).box,
+    );
+    this.addSettingRow(
+      wrap,
+      '抖动跟随声音响度',
+      this.makeToggle(c.ini.shakeSynchro, (b) => {
+        c.ini.shakeSynchro = b;
+        c.saveConfig();
+      }),
+    );
+
+    const sep = document.createElement('hr');
+    sep.className = 'modal-sep';
+    wrap.appendChild(sep);
+
+    const localTitle = document.createElement('div');
+    localTitle.className = 'section-mini-title';
+    localTitle.textContent = `3D 局部弹性抖动（${c.hasCurrentDepthMap() ? '当前图已就绪' : '需先分析 3D 深度'}）`;
+    wrap.appendChild(localTitle);
+
+    this.addSettingRow(
+      wrap,
+      '启用局部抖动（仅人物局部抖动，背景不动）',
+      this.makeToggle(ds.depthShakeEnabled, (b) => {
+        ds.depthShakeEnabled = b;
+        c.saveDepthSettings();
+      }),
+    );
+    this.addSettingRow(
+      wrap,
+      '抖动集中范围（小=整个人物 / 大=仅发射口）',
+      this.makeRange(
+        ds.shakeFocus,
+        0,
+        1,
+        0.02,
+        (v) => {
+          ds.shakeFocus = v;
+          c.saveDepthSettings();
+        },
+        (v) => `${Math.round(v * 100)}%`,
+      ).box,
+    );
+    this.addSettingRow(
+      wrap,
+      '冲击脉冲膨胀力度',
+      this.makeRange(
+        ds.shakePulse,
+        0,
+        2,
+        0.05,
+        (v) => {
+          ds.shakePulse = v;
+          c.saveDepthSettings();
+        },
+        (v) => `${v.toFixed(2)}×`,
+      ).box,
+    );
+
+    const actions = document.createElement('div');
+    actions.className = 'modal-actions';
+    if (!c.hasCurrentDepthMap()) {
+      const depthBtn = document.createElement('button');
+      depthBtn.type = 'button';
+      depthBtn.className = 'btn-secondary';
+      depthBtn.textContent = '去开启 3D 深度...';
+      depthBtn.onclick = () => this.openDepthStudio();
+      actions.appendChild(depthBtn);
+    }
+    const resetBtn = document.createElement('button');
+    resetBtn.type = 'button';
+    resetBtn.className = 'btn-secondary';
+    resetBtn.textContent = '重置抖动参数';
+    resetBtn.onclick = () => {
+      c.ini.shake = 10;
+      c.ini.shakeSpeed = 1.0;
+      c.ini.shakeSynchro = true;
+      ds.depthShakeEnabled = true;
+      ds.shakeFocus = 0.68;
+      ds.shakePulse = 1.0;
+      c.saveConfig();
+      c.saveDepthSettings();
+      this.openShakeDialog();
+    };
+    const doneBtn = document.createElement('button');
+    doneBtn.type = 'button';
+    doneBtn.className = 'btn-primary';
+    doneBtn.textContent = '完成';
+    doneBtn.onclick = () => this.close();
+    actions.append(resetBtn, doneBtn);
+    wrap.appendChild(actions);
+
+    this.openCard('抖动设置', wrap, 470);
+  }
+
   // ==================== 6. Audio Source & File Manager ====================
   openAudioManager(): void {
     const c = this.ctrl;
@@ -1979,6 +2122,7 @@ export class DialogManager {
       { label: '喷气样式', sub: c.lastGasName, onClick: () => this.openPatternPicker() },
       { label: '烟雾颜色', sub: '双色渐变', onClick: () => this.openColorPicker() },
       { label: '参数与大小', sub: `雾 ${c.getEffectiveParticleScale().toFixed(2)}×`, onClick: () => this.openEmitParamsDialog() },
+      { label: '抖动设置', sub: SHAKE_MODE_NAMES[c.shakable], active: c.shakable > 0, onClick: () => this.openShakeDialog() },
       { label: '3D 深度分析', sub: c.hasCurrentDepthMap() ? '已开启' : '未分析', active: c.hasCurrentDepthMap(), onClick: () => this.openDepthStudio() },
       { label: '屁声合成器', sub: c.synthConfig.mode === 'synth' ? '动态合成' : c.synthConfig.mode === 'mixed' ? '混播' : '文件', onClick: () => this.openSynthStudio() },
       { label: '音频文件管理', sub: '音效/配音', onClick: () => this.openAudioManager() },
