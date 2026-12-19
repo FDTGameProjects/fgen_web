@@ -547,13 +547,13 @@ export class PartSystem {
     em.streamCount = count;
   }
 
-  emitterBurst(emId: number, typeId: number, rawCount: number): void {
+  emitterBurst(emId: number, typeId: number, rawCount: number): number {
     const em = this.emitters[emId];
-    if (!em || !em.active) return;
+    if (!em || !em.active) return 0;
     let count = Math.trunc(rawCount);
-    if (count === 0) return;
+    if (count === 0) return 0;
     if (count < 0) {
-      if (Math.floor(Math.random() * (-count)) !== 0) return;
+      if (Math.floor(Math.random() * (-count)) !== 0) return 0;
       count = 1;
     }
     for (let i = 0; i < count; i++) {
@@ -582,6 +582,7 @@ export class PartSystem {
         : em.ymin + (em.ymax - em.ymin) * v;
       this.spawnOne(typeId, px, py);
     }
+    return count;
   }
 
   // --- Attractors ---

@@ -447,6 +447,21 @@ export class DialogManager {
     );
     this.addSettingRow(
       wrap,
+      '单次保底粒子下限',
+      this.makeRange(
+        c.ini.minBurstParticles,
+        0,
+        20,
+        1,
+        (v) => {
+          c.ini.minBurstParticles = Math.round(v);
+          c.saveConfig();
+        },
+        (v) => (v <= 0 ? '关闭' : `至少 ${Math.round(v)} 个`),
+      ).box,
+    );
+    this.addSettingRow(
+      wrap,
       '扩散膨胀幅度',
       this.makeRange(c.gasSizeScale, 0.2, 8.0, 0.1, (v) => c.setScale('size', v), (v) => `${v.toFixed(1)}×`).box,
     );
@@ -499,6 +514,7 @@ export class DialogManager {
       c.ini.globalParticleScale = 1.0;
       c.ini.globalParticleAlpha = 1.0;
       c.ini.scaleByResolution = true;
+      c.ini.minBurstParticles = 5;
       c.saveConfig();
       this.openEmitParamsDialog();
     };
@@ -620,6 +636,22 @@ export class DialogManager {
       maxPresets.appendChild(b);
     }
     wrap.appendChild(maxPresets);
+
+    this.addSettingRow(
+      wrap,
+      '单次喷射保底粒子下限',
+      this.makeRange(
+        c.ini.minBurstParticles,
+        0,
+        20,
+        1,
+        (v) => {
+          c.ini.minBurstParticles = Math.round(v);
+          c.saveConfig();
+        },
+        (v) => (v <= 0 ? '关闭' : `至少 ${Math.round(v)} 个`),
+      ).box,
+    );
 
     this.addSettingRow(
       wrap,

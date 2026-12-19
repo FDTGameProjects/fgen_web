@@ -473,6 +473,7 @@ export function parseIniText(text: string, base: IniConfig = DEFAULT_INI): IniCo
       if (key === 'ShakeSpeed' && !Number.isNaN(num)) cfg.shakeSpeed = clamp(num, 0, 1.99);
       if (key === 'ShakeSynchro') cfg.shakeSynchro = bool;
       if (key === 'MaxParticles' && !Number.isNaN(num)) cfg.maxParticles = clamp(Math.round(num), 500, 30000);
+      if (key === 'MinBurstParticles' && !Number.isNaN(num)) cfg.minBurstParticles = clamp(Math.round(num), 0, 30);
       if (key === 'GlobalParticleScale' && !Number.isNaN(num)) cfg.globalParticleScale = clamp(num, 0.15, 3.0);
       if (key === 'ScaleByResolution') cfg.scaleByResolution = bool;
       if (key === 'GlobalParticleAlpha' && !Number.isNaN(num)) cfg.globalParticleAlpha = clamp(num, 0.2, 1.0);
@@ -510,6 +511,7 @@ export function serializeIniText(cfg: IniConfig): string {
     `ShakeSpeed=${cfg.shakeSpeed}`,
     `ShakeSynchro=${cfg.shakeSynchro ? 1 : 0}`,
     `MaxParticles=${cfg.maxParticles}`,
+    `MinBurstParticles=${cfg.minBurstParticles}`,
     `GlobalParticleScale=${cfg.globalParticleScale}`,
     `ScaleByResolution=${cfg.scaleByResolution ? 1 : 0}`,
     `GlobalParticleAlpha=${cfg.globalParticleAlpha}`,

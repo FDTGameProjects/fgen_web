@@ -122,6 +122,42 @@ export interface ManifestJson {
   sounds: Record<string, string[]>;
 }
 
+const DEFAULT_IMAGE_HOLE_PRESETS: Record<
+  string,
+  { rx: number; ry: number; extras: { rx: number; ry: number }[] }
+> = {
+  'default.png': {
+    rx: 191.67 / 768,
+    ry: 1008.14 / 1360,
+    extras: [],
+  },
+  'default.jpg': {
+    rx: 191.67 / 768,
+    ry: 1008.14 / 1360,
+    extras: [],
+  },
+  'default2.png': {
+    rx: 905.0686400190622 / 1360,
+    ry: 424.77746207449627 / 768,
+    extras: [],
+  },
+  'default3.png': {
+    rx: 499.7042923080453 / 1024,
+    ry: 644.7549364613747 / 1024,
+    extras: [],
+  },
+  'default4.png': {
+    rx: 773.6585147062199 / 1360,
+    ry: 582.1237963306628 / 768,
+    extras: [
+      {
+        rx: 201.33283735686686 / 1360,
+        ry: 435.1519456518259 / 768,
+      },
+    ],
+  },
+};
+
 export class GameController {
   readonly renderer: StageRenderer;
   readonly audio: AudioEngine;
@@ -205,6 +241,7 @@ export class GameController {
   // Emit state
   emitParticle: boolean[] = new Array(GM.GAS_PATTERN_MAX).fill(false);
   private releaseAfterEmit: boolean[] = new Array(GM.GAS_PATTERN_MAX).fill(false);
+  private emitCarry: number[] = [];
   private hipEm = 0;
   private hipEmEx: number[] = [];
   private vacuumAttr = 0;
@@ -741,16 +778,25 @@ export class GameController {
       this.primaryHole = { x: saved.x, y: saved.y };
       this.extraHoles = saved.extras.map((p) => ({ ...p }));
     } else {
-      // Store default.png hole as relative ratio so replacing with any resolution keeps exact position
-      this.primaryHole =
-        key === 'default.png' || key === 'default.jpg'
-          ? {
-              x: Number(((144.25 / 578) * item.width).toFixed(2)),
-              y: Number(((759.07 / 1024) * item.height).toFixed(2)),
-            }
-          : { x: Math.round(item.width / 2), y: Math.round(item.height / 2) };
-      this.extraHoles = [];
-      this.holesMap.set(key, { x: this.primaryHole.x, y: this.primaryHole.y, extras: [] });
+      const preset = DEFAULT_IMAGE_HOLE_PRESETS[key];
+      if (preset) {
+        this.primaryHole = {
+          x: Number((preset.rx * item.width).toFixed(2)),
+          y: Number((preset.ry * item.height).toFixed(2)),
+        };
+        this.extraHoles = preset.extras.map((p) => ({
+          x: Number((p.rx * item.width).toFixed(2)),
+          y: Number((p.ry * item.height).toFixed(2)),
+        }));
+      } else {
+        this.primaryHole = { x: Math.round(item.width / 2), y: Math.round(item.height / 2) };
+        this.extraHoles = [];
+      }
+      this.holesMap.set(key, {
+        x: this.primaryHole.x,
+        y: this.primaryHole.y,
+        extras: this.extraHoles.map((p) => ({ ...p })),
+      });
     }
 
     if (!isSameImage) {
@@ -1583,6 +1629,11 @@ export class GameController {
   }
 
   applyParticleLimits(): void {
+    this.ini.minBurstParticles = clamp(
+      Math.round(this.ini.minBurstParticles ?? DEFAULT_INI.minBurstParticles),
+      0,
+      30,
+    );
     this.ps.setMaxParticles(this.ini.maxParticles);
     this.ps2.setMaxParticles(Math.max(500, Math.round(this.ini.maxParticles * 0.5)));
   }
@@ -2129,20 +2180,113 @@ export class GameController {
       const baseMainVz = hasDepth ? ((mouseD - holeD) * 0.015 + 0.0025) * drift : 0;
       const zSpread = hasDepth ? 0.018 + 0.045 * drift : 0.01;
 
+      const minBurst = clamp(
+        Math.round(this.ini.minBurstParticles ?? DEFAULT_INI.minBurstParticles),
+        0,
+        30,
+      );
+
+      // Compute audio-reactive multiplier without starving opening bursts, quiet sneaky sounds, or silent file pools
+      let synchroMul = 1.0;
+      if (this.ini.synchroMode) {
+        const soundActive = this.audio.isPlaying(this.prevFartSound);
+        if (check) {
+          synchroMul = Math.max(this.lastSoundLevel, 0.75);
+        } else if (soundActive) {
+          synchroMul = Math.max(this.lastSoundLevel, minBurst > 0 ? 0.3 : 0.01);
+        } else {
+          synchroMul = 1.0;
+        }
+      }
+
+      if (check) {
+        this.emitCarry.length = 0;
+      }
+
+      const itemCount = res.items.length;
+      const rates = new Array<number>(itemCount);
+      let totalRate = 0;
+      for (let i = 0; i < itemCount; i++) {
+        const r = Math.max(0, res.items[i].baseNum * this.gasNumScale * synchroMul);
+        rates[i] = r;
+        totalRate += r;
+      }
+
+      // Sustained emission floor so low-rate patterns (e.g. 0-7/0-8/0-9/2-5/2-9/4-4/4-6) never go dry while held
+      if (minBurst > 0 && itemCount > 0) {
+        const minSustainedRate = Math.max(0.2, minBurst * 0.05);
+        if (totalRate < minSustainedRate) {
+          if (totalRate > 1e-6) {
+            const scale = minSustainedRate / totalRate;
+            for (let i = 0; i < itemCount; i++) rates[i] *= scale;
+          } else {
+            const each = minSustainedRate / itemCount;
+            for (let i = 0; i < itemCount; i++) rates[i] = each;
+          }
+        }
+      }
+
+      // Convert per-frame rates into counts (deterministic fractional carry avoids zero-emission droughts)
+      const counts = new Array<number>(itemCount).fill(0);
+      let totalCount = 0;
+      for (let i = 0; i < itemCount; i++) {
+        const rate = rates[i];
+        let c: number;
+        if (rate >= 1) {
+          c = Math.ceil(rate);
+          this.emitCarry[i] = 0;
+        } else if (minBurst > 0) {
+          const acc = (this.emitCarry[i] ?? 0) + rate;
+          c = Math.floor(acc);
+          this.emitCarry[i] = acc - c;
+        } else {
+          c = rate > 0 ? -Math.ceil(1.0 / Math.max(rate, 0.0001)) : 0;
+        }
+        counts[i] = c;
+        if (c > 0) totalCount += c;
+      }
+
+      // Guaranteed opening burst floor on every trigger (even quick taps or quiet sneaky presets)
+      if (check && minBurst > 0 && itemCount > 0 && totalCount < minBurst) {
+        let deficit = minBurst - totalCount;
+        const order = res.items
+          .map((it, idx) => ({ idx, weight: Math.max(0.001, it.baseNum) }))
+          .sort((a, b) => b.weight - a.weight);
+
+        for (const entry of order) {
+          if (deficit <= 0) break;
+          if (counts[entry.idx] <= 0) {
+            counts[entry.idx] += 1;
+            deficit -= 1;
+          }
+        }
+
+        if (deficit > 0) {
+          const totalWeight = order.reduce((acc, e) => acc + e.weight, 0);
+          let assigned = 0;
+          const extras = order.map((entry) => {
+            const exact = (deficit * entry.weight) / totalWeight;
+            const whole = Math.floor(exact);
+            assigned += whole;
+            return { idx: entry.idx, whole, frac: exact - whole };
+          });
+          for (const e of extras) {
+            counts[e.idx] += e.whole;
+          }
+          let rem = deficit - assigned;
+          extras.sort((a, b) => b.frac - a.frac);
+          for (let k = 0; rem > 0 && k < extras.length; k++, rem--) {
+            counts[extras[k].idx] += 1;
+          }
+        }
+      }
+
       for (let idx = res.items.length - 1; idx >= 0; idx--) {
-        const { ptId, baseNum } = res.items[idx];
+        const { ptId } = res.items[idx];
+        const shotNum = counts[idx];
         const baseSizeIncr = this.pts.sizeIncrByPt.get(ptId) ?? 0.06;
         this.registry.size(ptId, 0.25, 0.25, baseSizeIncr * this.gasSizeScale, 0);
-
-        let shotNum = baseNum * this.gasNumScale;
-        if (this.ini.synchroMode) {
-          shotNum *= this.lastSoundLevel;
-        }
-        if (shotNum < 1) {
-          shotNum = -1 * Math.ceil(1.0 / Math.max(shotNum, 0.0001));
-        } else {
-          shotNum = Math.ceil(shotNum);
-        }
+        if (shotNum === 0) continue;
 
         // Primary hole burst with 3D depth initialization
         this.ps.spawnDepth = baseMainZ;
@@ -2174,6 +2318,8 @@ export class GameController {
       if (shouldCut && this.fartingTime > GM.BURST_THRESH) {
         this.fartingTime = 1;
       }
+    } else {
+      this.emitCarry.length = 0;
     }
   }
 

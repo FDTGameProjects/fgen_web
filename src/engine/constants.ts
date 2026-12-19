@@ -213,6 +213,7 @@ export interface IniConfig {
   debug: number;
   // Modern Web performance & visual scale settings
   maxParticles: number;
+  minBurstParticles: number;
   globalParticleScale: number;
   scaleByResolution: boolean;
   globalParticleAlpha: number;
@@ -240,6 +241,7 @@ export const DEFAULT_INI: IniConfig = {
   countToChangeImage: 3,
   debug: 0,
   maxParticles: 4000,
+  minBurstParticles: 5,
   globalParticleScale: 1.0,
   scaleByResolution: true,
   globalParticleAlpha: 1.0,

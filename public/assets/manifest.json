@@ -1,6 +1,9 @@
 {
   "images": [
-    "default.png"
+    "default.png",
+    "default2.png",
+    "default3.png",
+    "default4.png"
   ],
   "backgrounds": [],
   "sounds": {}
