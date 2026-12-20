@@ -1,5 +1,7 @@
 import './style.css';
+import { hasSeenWelcomeLocal } from './engine/storage';
 import { GameController } from './game/gameController';
+import { applyDocumentLocale, getLocaleMeta, onLocaleChange, t } from './i18n';
 import { DialogManager } from './ui/dialogs';
 import { OsdAndHud } from './ui/osd';
 import { TopBarUI } from './ui/topbar';
@@ -15,12 +17,19 @@ async function bootstrap(): Promise<void> {
   const modalRoot = document.getElementById('modal-root') as HTMLElement;
   const dropOverlay = document.getElementById('drop-overlay') as HTMLElement;
 
+  applyDocumentLocale();
   const ctrl = new GameController(canvas);
   const dialogs = new DialogManager(modalRoot, ctrl);
   const topbar = new TopBarUI(topbarEl, mobileDockEl, holeBannerEl, ctrl, dialogs);
   const hud = new OsdAndHud(osdLayer, statusBar, ctrl, () => dialogs.openSettingsDialog());
 
   ctrl.onUiDirty = () => topbar.sync();
+  onLocaleChange((code) => {
+    ctrl.refreshLocalizedState();
+    topbar.rebuild();
+    hud.refreshLocale();
+    ctrl.showOsd(t('osd.langSwitched', { lang: getLocaleMeta(code).nativeName }));
+  });
 
   const syncStageSize = () => {
     const rect = stageWrap.getBoundingClientRect();
@@ -40,6 +49,10 @@ async function bootstrap(): Promise<void> {
   await ctrl.init();
   syncStageSize();
   topbar.sync();
+
+  if (!hasSeenWelcomeLocal()) {
+    dialogs.openWelcomeDialog();
+  }
 
   // Keyboard bindings
   window.addEventListener('keydown', (e) => {
@@ -142,11 +155,11 @@ async function bootstrap(): Promise<void> {
         const buf = await file.arrayBuffer();
         if (ctrl.currentVoice > 0) {
           ctrl.addCustomVoiceFile(ctrl.currentVoice - 1, file.name, buf);
-          ctrl.showOsd(`已添加并保存配音：${file.name}`);
+          ctrl.showOsd(t('osd.droppedVoice', { name: file.name }));
         } else {
           const cat = ctrl.getCurrentSeCategory();
           ctrl.addCustomSeFile(cat, file.name, buf);
-          ctrl.showOsd(`已添加并保存音效：${file.name}`);
+          ctrl.showOsd(t('osd.droppedSe', { name: file.name }));
         }
       }
     }

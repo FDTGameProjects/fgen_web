@@ -1,5 +1,5 @@
-import { SHAKE_MODE_NAMES } from '../engine/constants';
 import { stripF8 } from '../engine/storage';
+import { getShakeModeName, t } from '../i18n';
 import type { GameController } from '../game/gameController';
 
 export class OsdAndHud {
@@ -13,6 +13,7 @@ export class OsdAndHud {
   private zoomBtn: HTMLButtonElement;
   private holeEl: HTMLSpanElement;
   private partBtn: HTMLButtonElement;
+  private meterWrap: HTMLSpanElement;
   private meterBarEl: HTMLElement;
   private flagsEl: HTMLSpanElement;
   private fpsEl: HTMLSpanElement;
@@ -42,7 +43,6 @@ export class OsdAndHud {
     this.zoomBtn = document.createElement('button');
     this.zoomBtn.type = 'button';
     this.zoomBtn.className = 'sb-btn';
-    this.zoomBtn.title = '点击恢复 100% 居中';
     this.zoomBtn.onclick = () => this.ctrl.resetView();
 
     this.holeEl = document.createElement('span');
@@ -53,16 +53,14 @@ export class OsdAndHud {
     const right = document.createElement('div');
     right.className = 'sb-group';
 
-    const meterWrap = document.createElement('span');
-    meterWrap.className = 'sb-meter';
-    meterWrap.title = '实时音量';
+    this.meterWrap = document.createElement('span');
+    this.meterWrap.className = 'sb-meter';
     this.meterBarEl = document.createElement('i');
-    meterWrap.appendChild(this.meterBarEl);
+    this.meterWrap.appendChild(this.meterBarEl);
 
     this.partBtn = document.createElement('button');
     this.partBtn.type = 'button';
     this.partBtn.className = 'sb-btn';
-    this.partBtn.title = '点击调整最大粒子数与烟雾总体大小 (F4)';
     if (onOpenSettings) {
       this.partBtn.onclick = () => onOpenSettings();
     }
@@ -73,9 +71,16 @@ export class OsdAndHud {
     this.fpsEl = document.createElement('span');
     this.fpsEl.className = 'sb-item sb-muted';
 
-    right.append(meterWrap, this.partBtn, this.flagsEl, this.fpsEl);
+    right.append(this.meterWrap, this.partBtn, this.flagsEl, this.fpsEl);
 
     this.statusBar.append(left, right);
+    this.refreshLocale();
+  }
+
+  refreshLocale(): void {
+    this.zoomBtn.title = t('hud.zoomTitle');
+    this.meterWrap.title = t('hud.volumeMeterTitle');
+    this.partBtn.title = t('hud.particlesTitle');
   }
 
   update(): void {
@@ -98,19 +103,22 @@ export class OsdAndHud {
     const lvlPct = Math.min(100, Math.round(c.lastSoundLevel * 100));
 
     const flags: string[] = [];
-    if (c.hasCurrentDepthMap()) flags.push('3D深度');
-    if (c.shakable > 0) flags.push(SHAKE_MODE_NAMES[c.shakable]);
-    if (c.touka) flags.push('抠图前置');
-    if (c.reverseShot) flags.push('反向');
-    if (c.partBlend) flags.push('发光');
+    if (c.isDepthEffectActive()) flags.push(t('hud.flagDepth'));
+    if (c.shakable > 0) flags.push(getShakeModeName(c.shakable));
+    if (c.touka) flags.push(t('hud.flagChroma'));
+    if (c.reverseShot) flags.push(t('hud.flagReverse'));
+    if (c.partBlend) flags.push(t('hud.flagBlend'));
 
     this.setText(
       this.imageEl,
-      img ? `${stripF8(img.name)} (${img.width}×${img.height})` : '未加载图片',
+      img ? `${stripF8(img.name)} (${img.width}×${img.height})` : t('hud.noImage'),
     );
-    this.setText(this.zoomBtn, `缩放 ${Math.round(c.imgScale * 100)}%`);
-    this.setText(this.holeEl, `发射点 ${1 + c.extraHoles.length}`);
-    this.setText(this.partBtn, `粒子 ${totalP}/${c.ini.maxParticles} · 烟雾 ${effScale.toFixed(2)}×`);
+    this.setText(this.zoomBtn, t('hud.zoom', { pct: Math.round(c.imgScale * 100) }));
+    this.setText(this.holeEl, t('hud.holes', { count: 1 + c.extraHoles.length }));
+    this.setText(
+      this.partBtn,
+      t('hud.particles', { cur: totalP, max: c.ini.maxParticles, scale: effScale.toFixed(2) }),
+    );
     this.meterBarEl.style.width = `${lvlPct}%`;
     this.setText(this.flagsEl, flags.join(' · '));
     this.setText(this.fpsEl, `${Math.round(c.lastFps)} fps`);
