@@ -254,11 +254,13 @@ function sequence(p: SynthParams): SequenceEvent[] {
   const gapUnit = quiet / sum(gaps);
   let offset = 0;
   return lengths.map((len, j) => {
-    const size = j === n - 1 ? total - offset : Math.round(len * soundingUnit);
+    const rawSize = j === n - 1 ? total - offset : Math.round(len * soundingUnit);
+    const size = Math.max(1, Math.min(total - Math.min(offset, total - 1), rawSize));
+    const safeOffset = Math.max(0, Math.min(total - size, offset));
     const level = j ? (0.83 + 0.17 * rng()) * (1 - (0.09 * j) / (n - 1)) : 1;
     const tuning = 1 + (drift * j) / (n - 1) + (rng() - 0.5) * 0.17;
-    const entry = { offset, size, level, tuning };
-    offset += size + Math.round((gaps[j] || 0) * gapUnit);
+    const entry = { offset: safeOffset, size, level, tuning };
+    offset = safeOffset + size + Math.round((gaps[j] || 0) * gapUnit);
     return entry;
   });
 }
@@ -272,7 +274,8 @@ interface GestureControl {
   jet: number;
 }
 
-function gesture(p: SynthParams, seed: number, duration: number): GestureControl {
+function gesture(p: SynthParams, seed: number, rawDuration: number): GestureControl {
+  const duration = Math.max(0.01, rawDuration);
   const rand = stream(seed);
   const force = p.force / 100;
   const flutter = p.flutter / 100;
@@ -283,11 +286,14 @@ function gesture(p: SynthParams, seed: number, duration: number): GestureControl
   const pinch = wander(rand, 0.05 + rand() * 0.08);
   const tissue = wander(rand, 0.023);
   const film = wander(stream(seed ^ 0xdf4297de), 0.062);
-  const attack = Math.min(
-    duration * 0.15,
-    mix((0.008 + (1 - force) ** 1.5 * 0.13) * (0.45 + rand()) * (1 - 0.48 * jet), 0.002, burst),
+  const attack = Math.max(
+    0.001,
+    Math.min(
+      duration * 0.15,
+      mix((0.008 + (1 - force) ** 1.5 * 0.13) * (0.45 + rand()) * (1 - 0.48 * jet), 0.002, burst),
+    ),
   );
-  const release = Math.min(duration * 0.36, (0.075 + rand() * 0.16) * (1 + air * 0.65));
+  const release = Math.max(0.001, Math.min(duration * 0.36, (0.075 + rand() * 0.16) * (1 + air * 0.65)));
   const decay = 0.08 + rand() * 0.34 + jet * 0.29;
   const bend = mix(rand() * 0.48 - 0.39, -0.19, jet);
   const arc = rand() * 0.29 - 0.14;
@@ -336,14 +342,16 @@ function gesture(p: SynthParams, seed: number, duration: number): GestureControl
 }
 
 function mode(out: Float32Array, index: number, hz: number, seconds: number, gain: number, phase: number): void {
-  const omega = (TAU * hz) / SYNTH_SAMPLE_RATE;
-  const r = Math.exp(-1 / (seconds * SYNTH_SAMPLE_RATE));
+  if (seconds <= 0 || hz <= 0 || !Number.isFinite(gain) || gain === 0) return;
+  const safeHz = Math.min(SYNTH_SAMPLE_RATE * 0.45, Math.max(20, hz));
+  const omega = (TAU * safeHz) / SYNTH_SAMPLE_RATE;
+  const r = Math.max(0.001, Math.exp(-1 / (seconds * SYNTH_SAMPLE_RATE)));
   const a = 2 * r * Math.cos(omega);
   const b = -r * r;
   let x = gain * Math.cos(phase);
   let y = (gain * Math.cos(phase - omega)) / r;
   const end = Math.min(out.length, index + Math.ceil(6 * seconds * SYNTH_SAMPLE_RATE));
-  const rise = Math.max(3, Math.min(18, (0.11 * SYNTH_SAMPLE_RATE) / hz));
+  const rise = Math.max(3, Math.min(18, (0.11 * SYNTH_SAMPLE_RATE) / safeHz));
   for (let i = index; i < end; i++) {
     out[i] += x * Math.min(1, (i - index) / rise);
     const next = a * x + b * y;
@@ -354,6 +362,7 @@ function mode(out: Float32Array, index: number, hz: number, seconds: number, gai
 
 function seal(out: Float32Array, index: number, width: number, gain: number): void {
   const n = Math.round(width * SYNTH_SAMPLE_RATE);
+  if (n <= 0 || !Number.isFinite(gain) || gain === 0) return;
   for (let j = -2 * n; j < n; j++) {
     const k = index + j;
     if (k < 0 || k >= out.length) continue;
@@ -363,8 +372,10 @@ function seal(out: Float32Array, index: number, width: number, gain: number): vo
 }
 
 function bubble(out: Float32Array, j: number, freq: number, gain: number): void {
+  if (freq <= 0 || !Number.isFinite(gain) || gain === 0) return;
+  const safeFreq = Math.min(SYNTH_SAMPLE_RATE * 0.45, Math.max(40, freq));
   const turns = 1.75;
-  const dt = freq / SYNTH_SAMPLE_RATE;
+  const dt = safeFreq / SYNTH_SAMPLE_RATE;
   const end = Math.min(out.length, j + Math.ceil((6 * turns) / dt));
   const decay = Math.exp(-dt / turns);
   let amp = gain;
@@ -489,7 +500,8 @@ function band(q: number) {
   let y2 = 0;
   return {
     tune(hz: number) {
-      const w = (TAU * hz) / SYNTH_SAMPLE_RATE;
+      const safeHz = Math.min(SYNTH_SAMPLE_RATE * 0.45, Math.max(20, hz));
+      const w = (TAU * safeHz) / SYNTH_SAMPLE_RATE;
       const alpha = Math.sin(w) / (2 * q);
       a = alpha / (1 + alpha);
       b = (2 * Math.cos(w)) / (1 + alpha);
@@ -636,13 +648,14 @@ function finish(out: Float32Array, p: SynthParams, ventMix: number): void {
   const lp = 1 - Math.exp((-TAU * mix(cutoff, 14000, ventMix)) / SYNTH_SAMPLE_RATE);
   const hp = 1 - Math.exp((-TAU * 34) / SYNTH_SAMPLE_RATE);
   const n = out.length;
+  if (n === 0) return;
   let dc = 0;
   let a = 0;
   let b = 0;
   let peak = 0;
   let sum = 0;
   for (let i = 0; i < n; i++) {
-    const x = out[i];
+    const x = Number.isFinite(out[i]) ? out[i] : 0;
     dc += (x - dc) * hp;
     a += (x - dc - a) * lp;
     b += (a - b) * lp;
@@ -790,7 +803,7 @@ function roomReverb(samples: Float32Array, p: SynthParams): void {
     const level = Math.abs(v);
     if (level >= 0.59) v = Math.sign(v) * (0.59 + 0.26 * Math.tanh((level - 0.59) / 0.26));
     if (i >= n - fadeOut) v *= smooth((n - i - 1) / fadeOut);
-    samples[i] = v + 0;
+    samples[i] = Number.isFinite(v) ? v + 0 : 0;
   }
 }
 

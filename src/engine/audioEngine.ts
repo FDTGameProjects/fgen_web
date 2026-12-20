@@ -34,8 +34,11 @@ export class AudioEngine {
 
   private nextHandle = 1;
   private active = new Map<number, ActiveInstance>();
+  private synthCache = new Map<string, { buf: AudioBuffer; result: SynthRenderResult }>();
   private scratchL = new Float32Array(512);
   private scratchR = new Float32Array(512);
+  private static readonly MAX_ACTIVE_VOICES = 6;
+  private static readonly MAX_SYNTH_CACHE = 6;
 
   constructor(voiceMax = 5) {
     for (let i = 0; i < voiceMax; i++) {
@@ -49,7 +52,15 @@ export class AudioEngine {
       this.ctx = new AC();
       this.masterGain = this.ctx.createGain();
       this.masterGain.gain.value = this.muted ? 0 : this.volume;
-      this.masterGain.connect(this.ctx.destination);
+      // Soft safety limiter prevents clipping/crackle when multiple loud/long synth buffers overlap
+      const limiter = this.ctx.createDynamicsCompressor();
+      limiter.threshold.value = -3;
+      limiter.knee.value = 6;
+      limiter.ratio.value = 12;
+      limiter.attack.value = 0.003;
+      limiter.release.value = 0.12;
+      this.masterGain.connect(limiter);
+      limiter.connect(this.ctx.destination);
     }
     if (this.ctx.state === 'suspended') {
       void this.ctx.resume();
@@ -193,6 +204,12 @@ export class AudioEngine {
     onEnded?: () => void,
   ): number {
     const ctx = this.ensureContext();
+    // Cap simultaneous active voices so rapid triggers with long maxed-out durations cannot overload WebAudio
+    while (this.active.size >= AudioEngine.MAX_ACTIVE_VOICES) {
+      const oldestKey = this.active.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.stopHandle(oldestKey);
+    }
     const src = ctx.createBufferSource();
     src.buffer = buf;
     src.playbackRate.value = Math.max(0.1, rate);
@@ -260,10 +277,21 @@ export class AudioEngine {
    */
   playSynth(options: SynthOptions): { handle: number; result: SynthRenderResult } {
     const ctx = this.ensureContext();
-    const result = renderFartSynth(options);
+    const cacheKey = JSON.stringify(options);
+    const hit = this.synthCache.get(cacheKey);
     const handle = this.nextHandle++;
+    if (hit) {
+      this.startAudioBuffer(handle, hit.buf, 1.0);
+      return { handle, result: hit.result };
+    }
+    const result = renderFartSynth(options);
     const buf = ctx.createBuffer(1, result.samples.length, result.sampleRate);
     buf.getChannelData(0).set(result.samples);
+    if (this.synthCache.size >= AudioEngine.MAX_SYNTH_CACHE) {
+      const oldest = this.synthCache.keys().next().value;
+      if (oldest !== undefined) this.synthCache.delete(oldest);
+    }
+    this.synthCache.set(cacheKey, { buf, result });
     this.startAudioBuffer(handle, buf, 1.0);
     return { handle, result };
   }
