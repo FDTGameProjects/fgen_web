@@ -4,7 +4,7 @@ import path from 'node:path';
 import { defineConfig, type Plugin } from 'vite';
 
 function readAppBuildMeta(): { appVersion: string; gitHash: string } {
-  let appVersion = '1.0.0';
+  let appVersion = '1.1.0';
   try {
     const pkg = JSON.parse(
       fs.readFileSync(path.resolve(process.cwd(), 'package.json'), 'utf-8'),
