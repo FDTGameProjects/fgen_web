@@ -23,8 +23,9 @@ function readAppBuildMeta(): { appVersion: string; gitHash: string } {
   } catch {
     // fallback to CI env (e.g. Cloudflare Pages) or dev
   }
-  if (!gitHash && process.env.CF_PAGES_COMMIT_SHA) {
-    gitHash = process.env.CF_PAGES_COMMIT_SHA.slice(0, 7);
+  const ciSha = process.env.WORKERS_CI_COMMIT_SHA || process.env.CF_PAGES_COMMIT_SHA;
+  if (!gitHash && ciSha) {
+    gitHash = ciSha.slice(0, 7);
   }
   return { appVersion, gitHash: gitHash || 'dev' };
 }
