@@ -656,6 +656,8 @@ export const zh = {
   // ==================== OSD Toast Messages ====================
   'osd.savedAll': '已保存全部参数与自定义素材',
   'osd.importedImg': '已导入并保存：{name}',
+  'osd.imgLoadFailed': '无法加载图片「{name}」：格式不支持或文件损坏',
+  'osd.imgUnsupportedHeic': '当前浏览器不支持 HEIC/HEIF 格式「{name}」，请先转为 PNG/JPG',
   'osd.importedBg': '已导入背景：{name}',
   'osd.loadedMouse': '已加载鼠标图像：{name}',
   'osd.clearedMouse': '已清除自定义鼠标图像',

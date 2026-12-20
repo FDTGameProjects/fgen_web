@@ -657,6 +657,8 @@ export const en: TranslationDict = {
   // ==================== OSD Toast Messages ====================
   'osd.savedAll': 'All settings and custom assets saved',
   'osd.importedImg': 'Imported and saved: {name}',
+  'osd.imgLoadFailed': 'Failed to load image "{name}": unsupported format or corrupted file',
+  'osd.imgUnsupportedHeic': 'This browser cannot decode HEIC/HEIF "{name}"; please convert to PNG/JPG',
   'osd.importedBg': 'Background imported: {name}',
   'osd.loadedMouse': 'Cursor image loaded: {name}',
   'osd.clearedMouse': 'Custom cursor image cleared',

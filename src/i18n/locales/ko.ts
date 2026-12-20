@@ -657,6 +657,8 @@ export const ko: TranslationDict = {
   // ==================== OSD Toast Messages ====================
   'osd.savedAll': '모든 설정과 사용자 지정 에셋을 저장했습니다',
   'osd.importedImg': '가져와서 저장했습니다: {name}',
+  'osd.imgLoadFailed': '이미지 "{name}" 로드 실패: 지원하지 않는 형식이거나 손상된 파일입니다',
+  'osd.imgUnsupportedHeic': '이 브라우저는 HEIC/HEIF 형식 "{name}"을 지원하지 않습니다. PNG/JPG로 변환해 주세요',
   'osd.importedBg': '배경을 가져왔습니다: {name}',
   'osd.loadedMouse': '커서 이미지를 로드했습니다: {name}',
   'osd.clearedMouse': '사용자 지정 커서 이미지를 지웠습니다',

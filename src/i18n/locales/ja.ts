@@ -657,6 +657,8 @@ export const ja: TranslationDict = {
   // ==================== OSD Toast Messages ====================
   'osd.savedAll': 'すべての設定とカスタム素材を保存しました',
   'osd.importedImg': '読み込んで保存しました：{name}',
+  'osd.imgLoadFailed': '画像「{name}」を読み込めません：未対応の形式か破損しています',
+  'osd.imgUnsupportedHeic': 'このブラウザーは HEIC/HEIF 形式「{name}」に未対応です。PNG/JPG に変換してください',
   'osd.importedBg': '背景を読み込みました：{name}',
   'osd.loadedMouse': 'カーソル画像を読み込みました：{name}',
   'osd.clearedMouse': 'カスタムカーソル画像を消去しました',

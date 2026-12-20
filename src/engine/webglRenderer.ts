@@ -169,7 +169,8 @@ void main() {
     sampleUv = mix(v_uv, sampleUv, 0.25);
   }
 
-  vec4 col = texture(u_tex, sampleUv) * v_color;
+  // Use unwarped screen-space derivatives so hardware mipmaps stay sharp and free of edge shimmer
+  vec4 col = textureGrad(u_tex, sampleUv, dFdx(v_uv), dFdy(v_uv)) * v_color;
 
   if (u_heatmapAlpha > 0.001) {
     vec3 heat = turboColormap(d);
@@ -325,19 +326,70 @@ void main() {
 }
 `;
 
+const SAFE_CANVAS_MAX_EDGE = 4096;
+const SAFE_CANVAS_MAX_PIXELS = 16_777_216; // iOS Safari 2D canvas area limit (~4096x4096)
+
+/** Smoothly downscales an image/canvas using iterative halving so high-res downscaling stays crisp. */
+function downscaleToCanvas(
+  source: HTMLImageElement | HTMLCanvasElement | ImageBitmap,
+  srcW: number,
+  srcH: number,
+  dstW: number,
+  dstH: number,
+): HTMLCanvasElement {
+  let cur: HTMLImageElement | HTMLCanvasElement | ImageBitmap = source;
+  let curW = srcW;
+  let curH = srcH;
+
+  // Iterative 2x halving avoids 1-step box-filter aliasing when shrinking very large photos
+  while (curW * 0.5 > dstW * 1.25 && curH * 0.5 > dstH * 1.25) {
+    const nextW = Math.max(dstW, Math.round(curW * 0.5));
+    const nextH = Math.max(dstH, Math.round(curH * 0.5));
+    const step = document.createElement('canvas');
+    step.width = nextW;
+    step.height = nextH;
+    const sctx = step.getContext('2d');
+    if (!sctx) break;
+    sctx.imageSmoothingEnabled = true;
+    sctx.imageSmoothingQuality = 'high';
+    sctx.drawImage(cur, 0, 0, nextW, nextH);
+    cur = step;
+    curW = nextW;
+    curH = nextH;
+  }
+
+  const out = document.createElement('canvas');
+  out.width = dstW;
+  out.height = dstH;
+  const octx = out.getContext('2d')!;
+  octx.imageSmoothingEnabled = true;
+  octx.imageSmoothingQuality = 'high';
+  octx.drawImage(cur, 0, 0, dstW, dstH);
+  return out;
+}
+
 /**
  * Chroma-key background removal:
  * Samples the bottom-left pixel (0, height - 1) and sets alpha = 0 for exact RGB matches
  * while preserving any existing alpha channel.
  */
 export function applyGmRemoveBack(source: HTMLImageElement | HTMLCanvasElement): HTMLCanvasElement {
-  const w = source instanceof HTMLImageElement ? source.naturalWidth : source.width;
-  const h = source instanceof HTMLImageElement ? source.naturalHeight : source.height;
+  const natW = source instanceof HTMLImageElement ? source.naturalWidth : source.width;
+  const natH = source instanceof HTMLImageElement ? source.naturalHeight : source.height;
+  const scale = Math.min(
+    1,
+    SAFE_CANVAS_MAX_EDGE / Math.max(1, natW, natH),
+    Math.sqrt(SAFE_CANVAS_MAX_PIXELS / Math.max(1, natW * natH)),
+  );
+  const w = Math.max(1, Math.round(natW * scale));
+  const h = Math.max(1, Math.round(natH * scale));
   const c = document.createElement('canvas');
   c.width = w;
   c.height = h;
   const ctx = c.getContext('2d', { willReadFrequently: true })!;
-  ctx.drawImage(source, 0, 0);
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(source, 0, 0, w, h);
   const imgData = ctx.getImageData(0, 0, w, h);
   const data = imgData.data;
   const blIdx = (h - 1) * w * 4;
@@ -359,11 +411,120 @@ export function applyGmRemoveBack(source: HTMLImageElement | HTMLCanvasElement):
 export function loadImage(url: string): Promise<HTMLImageElement> {
   return new Promise((resolve, reject) => {
     const img = new Image();
-    img.crossOrigin = 'anonymous';
-    img.onload = () => resolve(img);
+    // Only set crossOrigin for http(s) URLs; blob:/data: URLs don't need CORS and can fail on strict WebViews
+    if (/^https?:\/\//i.test(url)) {
+      img.crossOrigin = 'anonymous';
+    }
+    img.onload = () => {
+      if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+        resolve(img);
+      } else {
+        reject(new Error(`Decoded image has zero dimensions: ${url}`));
+      }
+    };
     img.onerror = () => reject(new Error(`Failed to load image: ${url}`));
     img.src = url;
   });
+}
+
+function inferImageMimeType(file: File): string {
+  if (file.type && file.type.startsWith('image/')) return file.type;
+  const lower = file.name.toLowerCase();
+  if (lower.endsWith('.png')) return 'image/png';
+  if (lower.endsWith('.jpg') || lower.endsWith('.jpeg') || lower.endsWith('.jfif') || lower.endsWith('.pjpeg')) {
+    return 'image/jpeg';
+  }
+  if (lower.endsWith('.webp')) return 'image/webp';
+  if (lower.endsWith('.gif')) return 'image/gif';
+  if (lower.endsWith('.bmp')) return 'image/bmp';
+  if (lower.endsWith('.avif')) return 'image/avif';
+  if (lower.endsWith('.svg')) return 'image/svg+xml';
+  if (lower.endsWith('.ico')) return 'image/x-icon';
+  if (lower.endsWith('.heic')) return 'image/heic';
+  if (lower.endsWith('.heif')) return 'image/heif';
+  return file.type || 'application/octet-stream';
+}
+
+function blobToDataUrl(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') resolve(reader.result);
+      else reject(new Error('FileReader produced non-string result'));
+    };
+    reader.onerror = () => reject(reader.error ?? new Error('FileReader failed'));
+    reader.readAsDataURL(blob);
+  });
+}
+
+export interface LoadedFileImage {
+  img: HTMLImageElement;
+  blob: Blob;
+  objectUrl?: string;
+}
+
+/**
+ * Resiliently decodes a user-selected File into an HTMLImageElement + standalone in-memory Blob:
+ * 1. Copies bytes out of transient mobile content:// picker handles so IndexedDB & reloads never break.
+ * 2. Infers missing MIME types common on Android/Windows downloads (.jfif, .webp, .avif, etc.).
+ * 3. Falls back from blob: URL -> Data URL -> createImageBitmap() for restrictive mobile WebViews.
+ */
+export async function loadImageFromFile(file: File): Promise<LoadedFileImage> {
+  const mime = inferImageMimeType(file);
+  let safeBlob: Blob = file;
+  try {
+    const buf = await file.arrayBuffer();
+    if (buf.byteLength === 0) {
+      throw new Error('Image file is empty (0 bytes)');
+    }
+    safeBlob = new Blob([buf], { type: mime });
+  } catch (err) {
+    if (file.size === 0) throw err;
+    safeBlob = file;
+  }
+
+  // Primary path: blob: URL (fast, low memory)
+  let objectUrl: string | undefined;
+  try {
+    objectUrl = URL.createObjectURL(safeBlob);
+    const img = await loadImage(objectUrl);
+    return { img, blob: safeBlob, objectUrl };
+  } catch {
+    if (objectUrl) {
+      URL.revokeObjectURL(objectUrl);
+      objectUrl = undefined;
+    }
+  }
+
+  // Fallback 1: FileReader Data URL (bypasses WebViews that restrict blob: URLs in <img>)
+  try {
+    const dataUrl = await blobToDataUrl(safeBlob);
+    const img = await loadImage(dataUrl);
+    return { img, blob: safeBlob };
+  } catch {
+    // try bitmap fallback
+  }
+
+  // Fallback 2: createImageBitmap -> normalized PNG canvas
+  if (typeof createImageBitmap === 'function') {
+    const bmp = await createImageBitmap(safeBlob);
+    try {
+      const scale = Math.min(
+        1,
+        SAFE_CANVAS_MAX_EDGE / Math.max(1, bmp.width, bmp.height),
+        Math.sqrt(SAFE_CANVAS_MAX_PIXELS / Math.max(1, bmp.width * bmp.height)),
+      );
+      const dw = Math.max(1, Math.round(bmp.width * scale));
+      const dh = Math.max(1, Math.round(bmp.height * scale));
+      const canvas = downscaleToCanvas(bmp, bmp.width, bmp.height, dw, dh);
+      const img = await loadImage(canvas.toDataURL('image/png'));
+      return { img, blob: safeBlob };
+    } finally {
+      bmp.close();
+    }
+  }
+
+  throw new Error(`Unsupported or unreadable image file: ${file.name}`);
 }
 
 function sliceStrip(img: HTMLImageElement | HTMLCanvasElement, frames: number): HTMLCanvasElement[] {
@@ -431,6 +592,9 @@ export class StageRenderer {
 
   private textures = new Map<string, TextureAsset>();
   private shapeTextures: (TextureAsset | null)[] = new Array(14).fill(null);
+  private maxTextureSize = 4096;
+  private anisoExt: EXT_texture_filter_anisotropic | null = null;
+  private maxAnisotropy = 1;
 
   constructor(canvas: HTMLCanvasElement, powerPreference: GpuPowerPreference = 'default') {
     this.canvas = canvas;
@@ -479,6 +643,16 @@ export class StageRenderer {
   }
 
   private initGL(gl: WebGL2RenderingContext): void {
+    this.maxTextureSize = Math.max(2048, Number(gl.getParameter(gl.MAX_TEXTURE_SIZE)) || 4096);
+    this.anisoExt =
+      gl.getExtension('EXT_texture_filter_anisotropic') ||
+      gl.getExtension('MOZ_EXT_texture_filter_anisotropic') ||
+      gl.getExtension('WEBKIT_EXT_texture_filter_anisotropic');
+    if (this.anisoExt) {
+      const maxA = Number(gl.getParameter(this.anisoExt.MAX_TEXTURE_MAX_ANISOTROPY_EXT)) || 1;
+      this.maxAnisotropy = Math.max(1, Math.min(8, maxA));
+    }
+
     // 1. Standard sprite batch program
     this.program = this.compileProgram(gl, VS_SRC, FS_SRC);
     this.uViewLoc = gl.getUniformLocation(this.program, 'u_view');
@@ -663,18 +837,51 @@ export class StageRenderer {
     if (this.gl && tex) this.gl.deleteTexture(tex);
   }
 
-  private uploadTexture(src: HTMLImageElement | HTMLCanvasElement): WebGLTexture | null {
+  private prepareUploadSource(src: HTMLImageElement | HTMLCanvasElement): HTMLImageElement | HTMLCanvasElement {
+    const srcW = src instanceof HTMLImageElement ? src.naturalWidth : src.width;
+    const srcH = src instanceof HTMLImageElement ? src.naturalHeight : src.height;
+    if (srcW <= 0 || srcH <= 0) return src;
+
+    // Respect GPU MAX_TEXTURE_SIZE (often 4096 on mobile) and keep VRAM/canvas area within 16 MP
+    const maxEdge = Math.min(this.maxTextureSize, 8192);
+    const scale = Math.min(
+      1,
+      maxEdge / Math.max(srcW, srcH),
+      Math.sqrt(SAFE_CANVAS_MAX_PIXELS / (srcW * srcH)),
+    );
+    if (scale >= 0.999) return src;
+
+    const dstW = Math.max(1, Math.round(srcW * scale));
+    const dstH = Math.max(1, Math.round(srcH * scale));
+    return downscaleToCanvas(src, srcW, srcH, dstW, dstH);
+  }
+
+  private uploadTexture(
+    src: HTMLImageElement | HTMLCanvasElement,
+    useMipmaps = true,
+  ): WebGLTexture | null {
     const gl = this.gl;
-    if (!gl) return null;
-    const tex = gl.createTexture()!;
+    if (!gl || gl.isContextLost()) return null;
+    const uploadSrc = this.prepareUploadSource(src);
+    const tex = gl.createTexture();
+    if (!tex) return null;
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, tex);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
     gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, 0);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, src);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, uploadSrc);
+    if (useMipmaps) {
+      // WebGL2 supports full NPOT mipmaps -> eliminates aliasing/shimmer on high-res downscaled images
+      gl.generateMipmap(gl.TEXTURE_2D);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+      if (this.anisoExt && this.maxAnisotropy > 1) {
+        gl.texParameterf(gl.TEXTURE_2D, this.anisoExt.TEXTURE_MAX_ANISOTROPY_EXT, this.maxAnisotropy);
+      }
+    } else {
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    }
     gl.bindTexture(gl.TEXTURE_2D, null);
     this.currentTex = null;
     return tex;
@@ -685,17 +892,19 @@ export class StageRenderer {
     source: HTMLImageElement | HTMLCanvasElement,
     originX = 0,
     originY = 0,
+    displayWidth?: number,
+    displayHeight?: number,
   ): TextureAsset {
     const prev = this.textures.get(key);
     if (prev) this.disposeAsset(prev);
-    const w = source instanceof HTMLImageElement ? source.naturalWidth : source.width;
-    const h = source instanceof HTMLImageElement ? source.naturalHeight : source.height;
+    const natW = source instanceof HTMLImageElement ? source.naturalWidth : source.width;
+    const natH = source instanceof HTMLImageElement ? source.naturalHeight : source.height;
     const asset: TextureAsset = {
       key,
-      glTex: this.uploadTexture(source),
+      glTex: this.uploadTexture(source, true),
       source,
-      width: w,
-      height: h,
+      width: displayWidth ?? natW,
+      height: displayHeight ?? natH,
       originX,
       originY,
     };
@@ -776,7 +985,8 @@ export class StageRenderer {
       const row = Math.floor(idx / 4);
       actx.drawImage(shapeImgs[idx], col * CELL + PAD, row * CELL + PAD);
     }
-    const atlasGlTex = this.uploadTexture(atlasCanvas);
+    // Keep mipmaps disabled on the tightly-packed particle atlas to avoid cell bleeding
+    const atlasGlTex = this.uploadTexture(atlasCanvas, false);
 
     for (let idx = 0; idx < shapeImgs.length; idx++) {
       const col = idx % 4;
@@ -952,6 +1162,8 @@ export class StageRenderer {
     } else if (this.ctx2d) {
       const ctx = this.ctx2d;
       ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = 'high';
       ctx.fillStyle = '#12151e';
       ctx.fillRect(0, 0, this.canvas.width, this.canvas.height);
       const sx = this.canvas.width / view.w;
@@ -1120,7 +1332,7 @@ export class StageRenderer {
       ctx.translate(x, y);
       if (angleDeg !== 0) ctx.rotate(-angleDeg * (Math.PI / 180));
       ctx.scale(xscale, yscale);
-      ctx.drawImage(asset.source, -asset.originX, -asset.originY);
+      ctx.drawImage(asset.source, -asset.originX, -asset.originY, asset.width, asset.height);
       ctx.restore();
     }
   }

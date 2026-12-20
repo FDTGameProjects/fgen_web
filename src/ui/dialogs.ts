@@ -57,6 +57,7 @@ export class DialogManager {
   private root: HTMLElement;
   private ctrl: GameController;
   private onCloseCleanup: (() => void) | null = null;
+  private activeFileInput: HTMLInputElement | null = null;
 
   constructor(root: HTMLElement, ctrl: GameController) {
     this.root = root;
@@ -75,8 +76,10 @@ export class DialogManager {
 
   pickAndAddImages(onDone?: () => void): void {
     this.pickFiles('image/*', true, async (files) => {
-      for (let i = 0; i < files.length; i++) {
-        await this.ctrl.addCustomImageFile(files[i], i === 0);
+      let selected = false;
+      for (const file of files) {
+        const ok = await this.ctrl.addCustomImageFile(file, !selected);
+        if (ok) selected = true;
       }
       onDone?.();
     });
@@ -2515,7 +2518,7 @@ export class DialogManager {
 
     const items: { label: string; sub?: string; active?: boolean; onClick: () => void }[] = [
       { label: t('mobileMenu.gallery'), sub: `${c.curImgIndex + 1}/${c.images.length}`, onClick: () => this.openImageGallery() },
-      { label: t('mobileMenu.addImg'), sub: t('mobileMenu.addImgSub'), onClick: () => { this.close(); this.pickAndAddImages(); } },
+      { label: t('mobileMenu.addImg'), sub: t('mobileMenu.addImgSub'), onClick: () => { this.pickAndAddImages(); this.close(); } },
       { label: t('mobileMenu.setPrimary'), sub: t('mobileMenu.setPrimarySub'), active: c.nowSetting && !c.settingExtraHole, onClick: () => { this.close(); c.startPlaceHole(false); } },
       { label: t('mobileMenu.addExtra'), sub: t('mobileMenu.addExtraSub', { count: c.extraHoles.length }), active: c.nowSetting && c.settingExtraHole, onClick: () => { this.close(); c.startPlaceHole(true); } },
       { label: t('mobileMenu.pattern'), sub: c.lastGasName, onClick: () => this.openPatternPicker() },
@@ -2810,14 +2813,60 @@ export class DialogManager {
     this.openCard(t('langDlg.title'), wrap, 400);
   }
 
-  private pickFiles(accept: string, multiple: boolean, onFiles: (files: FileList) => void | Promise<void>): void {
+  private pickFiles(
+    accept: string,
+    multiple: boolean,
+    onFiles: (files: File[]) => void | Promise<void>,
+  ): void {
+    if (this.activeFileInput) {
+      this.activeFileInput.remove();
+      this.activeFileInput = null;
+    }
+
     const inp = document.createElement('input');
     inp.type = 'file';
-    inp.accept = accept;
+    if (accept) inp.accept = accept;
     inp.multiple = multiple;
-    inp.onchange = () => {
-      if (inp.files && inp.files.length > 0) void onFiles(inp.files);
+    // Keep attached to DOM (offscreen, not display:none) and strongly referenced so iOS Safari,
+    // mobile WebViews, and desktop browsers never GC the element while the OS picker is open.
+    inp.style.position = 'fixed';
+    inp.style.left = '-9999px';
+    inp.style.top = '-9999px';
+    inp.style.width = '1px';
+    inp.style.height = '1px';
+    inp.style.opacity = '0';
+    inp.style.pointerEvents = 'none';
+    inp.setAttribute('aria-hidden', 'true');
+    inp.tabIndex = -1;
+
+    let handled = false;
+    const cleanup = () => {
+      if (this.activeFileInput === inp) {
+        this.activeFileInput = null;
+      }
+      inp.remove();
     };
+
+    inp.addEventListener('change', () => {
+      if (handled) return;
+      handled = true;
+      const files = inp.files ? Array.from(inp.files) : [];
+      cleanup();
+      if (files.length > 0) {
+        void Promise.resolve(onFiles(files)).catch((err) => {
+          console.error('[FartStudio] File picker callback failed:', err);
+        });
+      }
+    });
+
+    inp.addEventListener('cancel', () => {
+      if (handled) return;
+      handled = true;
+      cleanup();
+    });
+
+    document.body.appendChild(inp);
+    this.activeFileInput = inp;
     inp.click();
   }
 }

@@ -81,6 +81,7 @@ import {
 import {
   applyGmRemoveBack,
   loadImage,
+  loadImageFromFile,
   StageRenderer,
   type DepthParticleRenderOptions,
   type TextureAsset,
@@ -681,16 +682,27 @@ export class GameController {
     }
   }
 
-  async addCustomImageFile(file: File, selectImmediately = true): Promise<void> {
-    const url = URL.createObjectURL(file);
+  reportImageImportError(fileName: string, err: unknown): void {
+    console.error(`[FartStudio] Failed to import image "${fileName}":`, err);
+    if (/\.(heic|heif)$/i.test(fileName)) {
+      this.showOsd(t('osd.imgUnsupportedHeic', { name: fileName }));
+    } else {
+      this.showOsd(t('osd.imgLoadFailed', { name: fileName }));
+    }
+    this.notifyUi();
+  }
+
+  async addCustomImageFile(file: File, selectImmediately = true): Promise<boolean> {
+    let loadedUrl: string | undefined;
     try {
-      const img = await loadImage(url);
+      const { img, blob, objectUrl } = await loadImageFromFile(file);
+      loadedUrl = objectUrl;
       const storageId = `img_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
       const tex = this.renderer.registerImage(`img_custom_${storageId}`, img, 0, 0);
       this.images.push({
         name: file.name,
         storageId,
-        objectUrl: url,
+        objectUrl,
         source: img,
         opaqueTex: tex,
         chromaTex: null,
@@ -702,7 +714,7 @@ export class GameController {
       void saveUserImageAsset({
         id: storageId,
         name: file.name,
-        blob: file,
+        blob,
         createdAt: Date.now(),
       });
       if (selectImmediately) {
@@ -710,16 +722,19 @@ export class GameController {
       }
       this.showOsd(t('osd.importedImg', { name: file.name }));
       this.notifyUi();
+      return true;
     } catch (err) {
-      URL.revokeObjectURL(url);
-      throw err;
+      if (loadedUrl) URL.revokeObjectURL(loadedUrl);
+      this.reportImageImportError(file.name, err);
+      return false;
     }
   }
 
-  async addCustomBackgroundFile(file: File): Promise<void> {
-    const url = URL.createObjectURL(file);
+  async addCustomBackgroundFile(file: File): Promise<boolean> {
+    let loadedUrl: string | undefined;
     try {
-      const img = await loadImage(url);
+      const { img, blob, objectUrl } = await loadImageFromFile(file);
+      loadedUrl = objectUrl;
       const storageId = `bg_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
       const tex = this.renderer.registerImage(`bg_custom_${storageId}`, img, 0, 0);
       this.backgrounds.push({ name: file.name, storageId, tex });
@@ -727,30 +742,39 @@ export class GameController {
       void saveUserBackgroundAsset({
         id: storageId,
         name: file.name,
-        blob: file,
+        blob,
         createdAt: Date.now(),
       });
       this.saveSessionState();
       this.showOsd(t('osd.importedBg', { name: file.name }));
       this.notifyUi();
+      return true;
+    } catch (err) {
+      this.reportImageImportError(file.name, err);
+      return false;
     } finally {
-      URL.revokeObjectURL(url);
+      if (loadedUrl) URL.revokeObjectURL(loadedUrl);
     }
   }
 
-  async addCustomMouseImageFile(file: File): Promise<void> {
-    const url = URL.createObjectURL(file);
+  async addCustomMouseImageFile(file: File): Promise<boolean> {
+    let loadedUrl: string | undefined;
     try {
-      const img = await loadImage(url);
+      const { img, blob, objectUrl } = await loadImageFromFile(file);
+      loadedUrl = objectUrl;
       const mCanvas = applyGmRemoveBack(img);
       this.renderer.registerImage('mouse_image', mCanvas, mCanvas.width / 2, mCanvas.height / 2);
       if (this.victimStatus === 0) this.victimStatus = 1;
-      void saveUserMouseAsset(file.name, file);
+      void saveUserMouseAsset(file.name, blob);
       this.saveSessionState();
       this.showOsd(t('osd.loadedMouse', { name: file.name }));
       this.notifyUi();
+      return true;
+    } catch (err) {
+      this.reportImageImportError(file.name, err);
+      return false;
     } finally {
-      URL.revokeObjectURL(url);
+      if (loadedUrl) URL.revokeObjectURL(loadedUrl);
     }
   }
 
@@ -775,7 +799,14 @@ export class GameController {
   private ensureChromaTex(item: LoadedImageItem): TextureAsset {
     if (!item.chromaTex) {
       const c = applyGmRemoveBack(item.source);
-      item.chromaTex = this.renderer.registerImage(`img_chroma_${item.name}_${Date.now()}`, c, 0, 0);
+      item.chromaTex = this.renderer.registerImage(
+        `img_chroma_${item.name}_${Date.now()}`,
+        c,
+        0,
+        0,
+        item.width,
+        item.height,
+      );
     }
     return item.chromaTex;
   }
@@ -950,18 +981,23 @@ export class GameController {
     }
   }
 
-  async importDepthPngForCurrentImage(file: File): Promise<void> {
+  async importDepthPngForCurrentImage(file: File): Promise<boolean> {
     const item = this.currentImage;
-    if (!item) return;
-    const url = URL.createObjectURL(file);
+    if (!item) return false;
+    let loadedUrl: string | undefined;
     try {
-      const img = await loadImage(url);
+      const { img, objectUrl } = await loadImageFromFile(file);
+      loadedUrl = objectUrl;
       const map = imageToDepthMap(img);
       this.attachDepthMap(item, map);
       await this.depthService.saveCached(this.getDepthCacheKey(item), map);
       this.showOsd(t('osd.depthImported', { name: file.name }));
+      return true;
+    } catch (err) {
+      this.reportImageImportError(file.name, err);
+      return false;
     } finally {
-      URL.revokeObjectURL(url);
+      if (loadedUrl) URL.revokeObjectURL(loadedUrl);
     }
   }
 

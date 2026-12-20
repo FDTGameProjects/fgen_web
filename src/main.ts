@@ -145,23 +145,69 @@ async function bootstrap(): Promise<void> {
     const files = e.dataTransfer?.files;
     if (!files || files.length === 0) return;
 
-    let firstImg = true;
+    let selectedImg = false;
     for (const file of Array.from(files)) {
       const lower = file.name.toLowerCase();
-      if (/\.(png|jpe?g|bmp|webp|gif)$/.test(lower)) {
-        await ctrl.addCustomImageFile(file, firstImg);
-        firstImg = false;
-      } else if (/\.(wav|mp3|ogg|m4a)$/.test(lower)) {
-        const buf = await file.arrayBuffer();
-        if (ctrl.currentVoice > 0) {
-          ctrl.addCustomVoiceFile(ctrl.currentVoice - 1, file.name, buf);
-          ctrl.showOsd(t('osd.droppedVoice', { name: file.name }));
-        } else {
-          const cat = ctrl.getCurrentSeCategory();
-          ctrl.addCustomSeFile(cat, file.name, buf);
-          ctrl.showOsd(t('osd.droppedSe', { name: file.name }));
+      const isImage =
+        file.type.startsWith('image/') ||
+        /\.(png|jpe?g|jfif|pjpeg|pjp|bmp|webp|gif|avif|svg|ico|heic|heif)$/.test(lower);
+      const isAudio =
+        file.type.startsWith('audio/') || /\.(wav|mp3|ogg|m4a|flac|aac|webm)$/.test(lower);
+
+      if (isImage) {
+        const ok = await ctrl.addCustomImageFile(file, !selectedImg);
+        if (ok) selectedImg = true;
+      } else if (isAudio) {
+        try {
+          const buf = await file.arrayBuffer();
+          if (ctrl.currentVoice > 0) {
+            ctrl.addCustomVoiceFile(ctrl.currentVoice - 1, file.name, buf);
+            ctrl.showOsd(t('osd.droppedVoice', { name: file.name }));
+          } else {
+            const cat = ctrl.getCurrentSeCategory();
+            ctrl.addCustomSeFile(cat, file.name, buf);
+            ctrl.showOsd(t('osd.droppedSe', { name: file.name }));
+          }
+        } catch (err) {
+          console.error('[FartStudio] Failed to import dropped audio:', err);
         }
       }
+    }
+    topbar.sync();
+  });
+
+  // Clipboard Paste (Ctrl+V) for images
+  window.addEventListener('paste', async (e) => {
+    const active = document.activeElement;
+    if (
+      active instanceof HTMLInputElement ||
+      active instanceof HTMLTextAreaElement ||
+      active instanceof HTMLSelectElement
+    ) {
+      return;
+    }
+    const items = e.clipboardData?.items;
+    if (!items || items.length === 0) return;
+
+    const imageFiles: File[] = [];
+    for (const item of Array.from(items)) {
+      if (item.kind === 'file' && item.type.startsWith('image/')) {
+        const f = item.getAsFile();
+        if (f) imageFiles.push(f);
+      }
+    }
+    if (imageFiles.length === 0) return;
+
+    e.preventDefault();
+    let selectedImg = false;
+    for (const raw of imageFiles) {
+      const ext = (raw.type.split('/')[1] || 'png').replace(/[^a-z0-9]/gi, '') || 'png';
+      const named =
+        raw.name && raw.name !== 'image.png'
+          ? raw
+          : new File([raw], `pasted_${Date.now()}.${ext}`, { type: raw.type || 'image/png' });
+      const ok = await ctrl.addCustomImageFile(named, !selectedImg);
+      if (ok) selectedImg = true;
     }
     topbar.sync();
   });
