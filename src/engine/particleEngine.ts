@@ -154,6 +154,8 @@ export interface Particle {
   r: number;
   g: number;
   b: number;
+  customC1?: RGB;
+  customC2?: RGB;
   alpha: number;
   size: number;
   startSub: number;
@@ -474,10 +476,12 @@ export class PartSystem {
   drawOrder = true; // true = old-to-new, false = new-to-old
   maxParticles = 4000;
 
-  // 3D depth spawn parameters (used for depth-aware occlusion & perspective drift)
+  // 3D depth & per-emitter color spawn parameters
   spawnDepth = 0.5;
   spawnVz = 0;
   spawnZSpread = 0.025;
+  spawnColor1: RGB | null = null;
+  spawnColor2: RGB | null = null;
 
   particles: Particle[] = [];
   private evictCursor = 0;
@@ -676,9 +680,11 @@ export class PartSystem {
     isSubParticle = false,
     inheritZ?: number,
     inheritVz?: number,
+    inheritC1?: RGB,
+    inheritC2?: RGB,
   ): void {
     for (let i = 0; i < count; i++) {
-      this.spawnOne(typeId, x, y, isSubParticle, inheritZ, inheritVz);
+      this.spawnOne(typeId, x, y, isSubParticle, inheritZ, inheritVz, inheritC1, inheritC2);
     }
   }
 
@@ -688,6 +694,8 @@ export class PartSystem {
     y: number,
     inheritZ?: number,
     inheritVz?: number,
+    inheritC1?: RGB,
+    inheritC2?: RGB,
   ): Particle | null {
     const t = this.registry.get(typeId);
     if (!t) return null;
@@ -698,6 +706,23 @@ export class PartSystem {
       inheritVz !== undefined
         ? inheritVz * 0.72 + (Math.random() - 0.5) * 0.0012
         : this.spawnVz + (Math.random() - 0.5) * Math.max(0.0015, Math.abs(this.spawnVz) * 0.7);
+    let customC1: RGB | undefined;
+    let customC2: RGB | undefined;
+    if (inheritC1 && inheritC2) {
+      customC1 = inheritC1;
+      customC2 = inheritC2;
+    } else if (this.spawnColor1 && this.spawnColor2) {
+      const jit = (c: RGB): RGB => {
+        const f = 0.92 + Math.random() * 0.16;
+        return [
+          Math.max(0, Math.min(255, c[0] * f)),
+          Math.max(0, Math.min(255, c[1] * f)),
+          Math.max(0, Math.min(255, c[2] * f)),
+        ];
+      };
+      customC1 = jit(this.spawnColor1);
+      customC2 = jit(this.spawnColor2);
+    }
     const p: Particle = {
       alive: true,
       typeId,
@@ -715,6 +740,8 @@ export class PartSystem {
       r: 255,
       g: 255,
       b: 255,
+      customC1,
+      customC2,
       alpha: t.a1,
       size: sampleDistr(t.sizeMin, t.sizeMax, PsDistr.LINEAR),
       startSub: t.spriteRandom ? Math.floor(Math.random() * 10000) : 0,
@@ -731,6 +758,8 @@ export class PartSystem {
     isSubParticle = false,
     inheritZ?: number,
     inheritVz?: number,
+    inheritC1?: RGB,
+    inheritC2?: RGB,
   ): void {
     const len = this.particles.length;
     const cap = this.maxParticles;
@@ -741,7 +770,7 @@ export class PartSystem {
       if (Math.random() >= keepProb) return;
     }
 
-    const p = this.buildParticle(typeId, x, y, inheritZ, inheritVz);
+    const p = this.buildParticle(typeId, x, y, inheritZ, inheritVz, inheritC1, inheritC2);
     if (!p) return;
 
     if (len < cap) {
@@ -756,6 +785,19 @@ export class PartSystem {
 
   /** Evaluate particle RGB color across lifetime. */
   private evalColor(p: Particle, t: PartType): void {
+    if (p.customC1 && p.customC2) {
+      if (p.age < 1 || p.life < 1) {
+        p.r = p.customC1[0];
+        p.g = p.customC1[1];
+        p.b = p.customC1[2];
+      } else {
+        const u = Math.min(1, p.age / p.life);
+        p.r = p.customC1[0] + (p.customC2[0] - p.customC1[0]) * u;
+        p.g = p.customC1[1] + (p.customC2[1] - p.customC1[1]) * u;
+        p.b = p.customC1[2] + (p.customC2[2] - p.customC1[2]) * u;
+      }
+      return;
+    }
     if (p.age < 1 || p.life < 1) {
       switch (t.colorMode) {
         case 0:
@@ -818,14 +860,14 @@ export class PartSystem {
         let dn = t.deathNumber;
         if (dn < 0 && Math.floor(Math.random() * (-dn)) === 0) dn = 1;
         if (dn > 0 && t.deathType >= 0) {
-          this.createParticles(p.x, p.y, t.deathType, dn, true, p.z, p.vz);
+          this.createParticles(p.x, p.y, t.deathType, dn, true, p.z, p.vz, p.customC1, p.customC2);
         }
       }
       if (p.alive) {
         let sn = t.stepNumber;
         if (sn < 0 && Math.floor(Math.random() * (-sn)) === 0) sn = 1;
         if (sn > 0 && t.stepType >= 0) {
-          this.createParticles(p.x, p.y, t.stepType, sn, true, p.z, p.vz);
+          this.createParticles(p.x, p.y, t.stepType, sn, true, p.z, p.vz, p.customC1, p.customC2);
         }
       }
     }
