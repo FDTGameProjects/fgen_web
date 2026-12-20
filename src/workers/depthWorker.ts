@@ -93,6 +93,7 @@ export interface DepthWorkerRequest {
   modelId: string;
   dtype: 'q8' | 'fp16' | 'fp32';
   preferWebGPU: boolean;
+  gpuPreference?: 'default' | 'high-performance' | 'low-power';
   remoteHost: string;
 }
 
@@ -113,6 +114,7 @@ export interface DepthWorkerResult {
   width: number;
   height: number;
   backend: 'webgpu' | 'wasm';
+  gpuName?: string;
   elapsedMs: number;
 }
 
@@ -130,20 +132,65 @@ type PipelineFn = (input: RawImage) => Promise<{
 let cachedPipe: PipelineFn | null = null;
 let cachedKey = '';
 let activeBackend: 'webgpu' | 'wasm' = 'wasm';
+let activeGpuName = '';
+let webgpuFailed = false;
+let activeGpuPref: 'default' | 'high-performance' | 'low-power' = 'default';
 
-async function hasWebGPU(): Promise<boolean> {
+// Intercept worker-side navigator.gpu.requestAdapter so even internal calls without powerPreference
+// honor the user's chosen GPU preference (discrete high-performance vs integrated low-power).
+const navGpu = (navigator as unknown as {
+  gpu?: {
+    requestAdapter: (opts?: { powerPreference?: string; forceFallbackAdapter?: boolean }) => Promise<{
+      info?: { description?: string; device?: string; vendor?: string; architecture?: string };
+    } | null>;
+  };
+}).gpu;
+const rawRequestAdapter = navGpu?.requestAdapter?.bind(navGpu);
+if (navGpu && rawRequestAdapter) {
+  navGpu.requestAdapter = (opts?: { powerPreference?: string; forceFallbackAdapter?: boolean }) => {
+    const pref = activeGpuPref === 'default' ? opts?.powerPreference : activeGpuPref;
+    const nextOpts = pref ? { ...(opts ?? {}), powerPreference: pref } : opts;
+    return rawRequestAdapter(nextOpts);
+  };
+}
+
+function formatAdapterName(adapter: {
+  info?: { description?: string; device?: string; vendor?: string; architecture?: string };
+} | null): string {
+  const info = adapter?.info;
+  if (!info) return '';
+  if (info.description) return info.description;
+  const parts = [info.vendor, info.architecture, info.device].filter(Boolean);
+  return parts.join(' ');
+}
+
+async function probeWebGPU(pref: 'default' | 'high-performance' | 'low-power'): Promise<string | null> {
+  if (webgpuFailed || !navGpu) return null;
   try {
-    const gpu = (navigator as unknown as { gpu?: { requestAdapter: () => Promise<unknown> } }).gpu;
-    if (!gpu) return false;
-    const adapter = await gpu.requestAdapter();
-    return Boolean(adapter);
+    const adapter = await navGpu.requestAdapter(pref === 'default' ? undefined : { powerPreference: pref });
+    if (!adapter) return null;
+    return formatAdapterName(adapter) || 'WebGPU';
   } catch {
-    return false;
+    return null;
   }
 }
 
 async function getOrLoadPipeline(req: DepthWorkerRequest): Promise<PipelineFn> {
-  const key = `${req.remoteHost}|${req.modelId}|${req.dtype}|${req.preferWebGPU}`;
+  const gpuPref = req.gpuPreference ?? 'default';
+  if (gpuPref !== activeGpuPref) {
+    activeGpuPref = gpuPref;
+    webgpuFailed = false;
+  }
+
+  // Forward powerPreference to ONNX Runtime WebGPU backend config
+  const onnxEnv = (env as unknown as { backends?: { onnx?: { webgpu?: { powerPreference?: string } } } })
+    .backends?.onnx;
+  if (onnxEnv?.webgpu) {
+    onnxEnv.webgpu.powerPreference = gpuPref === 'default' ? undefined : gpuPref;
+  }
+
+  const wantWebGPU = req.preferWebGPU && !webgpuFailed;
+  const key = `${req.remoteHost}|${req.modelId}|${req.dtype}|${wantWebGPU}|${gpuPref}`;
   if (cachedPipe && cachedKey === key) return cachedPipe;
 
   const normalizedHost = req.remoteHost.endsWith('/') ? req.remoteHost : `${req.remoteHost}/`;
@@ -165,27 +212,32 @@ async function getOrLoadPipeline(req: DepthWorkerRequest): Promise<PipelineFn> {
     self.postMessage(msg);
   };
 
-  const tryLoad = async (device: 'webgpu' | 'wasm') => {
+  const tryLoad = async (device: 'webgpu' | 'wasm', effectiveWebGPU: boolean, gpuLabel: string) => {
     const pipe = (await pipeline('depth-estimation', req.modelId, {
       device,
       dtype: req.dtype,
       progress_callback,
     } as Record<string, unknown>)) as unknown as PipelineFn;
     activeBackend = device;
+    activeGpuName = gpuLabel;
     cachedPipe = pipe;
-    cachedKey = key;
+    cachedKey = `${req.remoteHost}|${req.modelId}|${req.dtype}|${effectiveWebGPU}|${gpuPref}`;
     return pipe;
   };
 
-  if (req.preferWebGPU && (await hasWebGPU())) {
-    try {
-      return await tryLoad('webgpu');
-    } catch {
-      // Transparent fallback to WASM using the exact same cached ONNX file
-      return await tryLoad('wasm');
+  if (wantWebGPU) {
+    const gpuName = await probeWebGPU(gpuPref);
+    if (gpuName) {
+      try {
+        return await tryLoad('webgpu', true, gpuName);
+      } catch {
+        // Remember WebGPU failure so subsequent image switches stay on cached WASM cleanly
+        webgpuFailed = true;
+        return await tryLoad('wasm', false, 'CPU (WASM)');
+      }
     }
   }
-  return await tryLoad('wasm');
+  return await tryLoad('wasm', false, 'CPU (WASM)');
 }
 
 self.addEventListener('message', async (ev: MessageEvent<DepthWorkerRequest>) => {
@@ -201,8 +253,9 @@ self.addEventListener('message', async (ev: MessageEvent<DepthWorkerRequest>) =>
     try {
       out = await pipe(img);
     } catch (inferErr) {
-      // If WebGPU fails at runtime on a quantized op, fall back to WASM cleanly
+      // If WebGPU fails at runtime (e.g. dynamic shape switch across aspect ratios), permanently fall back to WASM
       if (activeBackend === 'webgpu') {
+        webgpuFailed = true;
         cachedPipe = null;
         cachedKey = '';
         const wasmPipe = await getOrLoadPipeline({ ...req, preferWebGPU: false });
@@ -236,6 +289,7 @@ self.addEventListener('message', async (ev: MessageEvent<DepthWorkerRequest>) =>
       width: outW,
       height: outH,
       backend: activeBackend,
+      gpuName: activeGpuName || undefined,
       elapsedMs,
     };
     self.postMessage(res, { transfer: [depth.buffer] });

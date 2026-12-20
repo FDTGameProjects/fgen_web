@@ -1,4 +1,5 @@
-import { GM, PT_SHAPE_FILES } from './constants';
+import { t } from '../i18n';
+import { GM, PT_SHAPE_FILES, type GpuPowerPreference } from './constants';
 import type { DepthMapData } from './depthService';
 import { gmTriWave, type PartSystem } from './particleEngine';
 
@@ -24,16 +25,25 @@ export interface ViewRect {
   h: number;
 }
 
+export interface DepthImageHole {
+  uvX: number;
+  uvY: number;
+  depth: number;
+}
+
 export interface DepthImageShakeParams {
   depthTex: WebGLTexture;
   holeUvX: number;
   holeUvY: number;
   holeDepth: number;
+  holes?: DepthImageHole[]; // primary + extra emitter holes (up to 10)
   shakeUvX: number;
   shakeUvY: number;
   pulse: number; // radial elastic pressure bulge
   focus: number; // 0 = whole foreground subject, 1 = localized around hole
   heatmapAlpha: number; // 0 = off, >0 = false-color depth overlay
+  planePreviewAlpha: number; // 0..1 virtual 3D depth-slice plane preview opacity
+  planeDepth: number; // 0..1 depth of the virtual slice plane (holeDepth + depthOffset)
 }
 
 export interface DepthParticleRenderOptions {
@@ -45,7 +55,7 @@ export interface DepthParticleRenderOptions {
   occlusionEnabled: boolean;
   occlusionSoftness: number;
   volumetricStrength: number;
-  perspectiveStrength: number;
+  depthSizeStrength: number; // 0 = off, >0 = exponential near-large / far-small 3D perspective scaling
   refDepth: number;
 }
 
@@ -90,9 +100,12 @@ in vec2 v_uv;
 in vec4 v_color;
 uniform sampler2D u_tex;
 uniform sampler2D u_depthTex;
-uniform vec4 u_holeInfo;   // holeUvX, holeUvY, holeDepth, aspect
-uniform vec4 u_shakeInfo;  // shakeUvX, shakeUvY, pulse, focus
+uniform vec4 u_holeInfo;     // primary holeUvX, holeUvY, holeDepth, aspect
+uniform int u_holeCount;     // 1..10 (primary + extra emitter holes)
+uniform vec4 u_holes[10];    // each: uvX, uvY, depth, 0
+uniform vec4 u_shakeInfo;    // shakeUvX, shakeUvY, pulse, focus
 uniform float u_heatmapAlpha;
+uniform vec2 u_planePreview; // x = alpha (0..1), y = planeDepth (0..1)
 out vec4 outColor;
 
 vec3 turboColormap(float x) {
@@ -110,33 +123,49 @@ vec3 turboColormap(float x) {
 
 void main() {
   float d = texture(u_depthTex, v_uv).r;
-  float holeDepth = u_holeInfo.z;
+  float aspect = u_holeInfo.w;
   float focus = clamp(u_shakeInfo.w, 0.0, 1.0);
-
-  // Isolate subject/foreground layer from far background
   float depthBand = mix(0.32, 0.15, focus);
-  float depthMask = smoothstep(holeDepth - depthBand, holeDepth - depthBand * 0.18, d);
-
-  // Circular spatial elastic falloff around the emitter hole
-  vec2 rel = (v_uv - u_holeInfo.xy) * vec2(u_holeInfo.w, 1.0);
-  float dist = length(rel);
   float radius = mix(0.95, 0.22, focus);
-  float spatialMask = exp(-(dist * dist) / max(0.004, radius * radius));
+  float invR2 = 1.0 / max(0.004, radius * radius);
+  float focusBlend = clamp(focus * 1.15, 0.0, 1.0);
 
-  // Blend whole-subject depth shake with localized elastic jiggle around the hole
-  float weight = depthMask * mix(1.0, spatialMask, clamp(focus * 1.15, 0.0, 1.0));
+  // Combine depth-aware localized elastic shake & radial bulge across ALL emitter holes (primary + extras)
+  float maxWeight = 0.0;
+  float bestHoleDepth = u_holeInfo.z;
+  vec2 totalBulge = vec2(0.0);
+  int hCount = clamp(u_holeCount, 1, 10);
+
+  for (int i = 0; i < 10; i++) {
+    if (i >= hCount) break;
+    vec3 h = u_holes[i].xyz;
+    float dm = smoothstep(h.z - depthBand, h.z - depthBand * 0.18, d);
+    vec2 rel = (v_uv - h.xy) * vec2(aspect, 1.0);
+    float dist = length(rel);
+    float sm = exp(-(dist * dist) * invR2);
+    float w = dm * mix(1.0, sm, focusBlend);
+    if (w > maxWeight) {
+      maxWeight = w;
+      bestHoleDepth = h.z;
+    }
+
+    vec2 rDir = dist > 0.001 ? (rel / dist) / vec2(aspect, 1.0) : vec2(0.0);
+    totalBulge += -rDir * (u_shakeInfo.z * 0.022 * sm * dm * smoothstep(0.0, 0.05, dist));
+  }
+
+  // Clamp combined bulge so nearby/overlapping holes never tear or over-stretch pixels
+  float bulgeLen = length(totalBulge);
+  if (bulgeLen > 0.045) {
+    totalBulge *= 0.045 / bulgeLen;
+  }
+
   float parallax = 0.72 + 0.56 * d;
-
-  // Radial pressure-pulse bulge centered on the hole
-  vec2 radialDir = dist > 0.001 ? (rel / dist) / vec2(u_holeInfo.w, 1.0) : vec2(0.0);
-  vec2 bulge = -radialDir * (u_shakeInfo.z * 0.022 * spatialMask * depthMask * smoothstep(0.0, 0.05, dist));
-
-  vec2 disp = -u_shakeInfo.xy * weight * parallax + bulge;
+  vec2 disp = -u_shakeInfo.xy * maxWeight * parallax + totalBulge;
   vec2 sampleUv = clamp(v_uv + disp, vec2(0.001), vec2(0.999));
 
   // Guard against bleeding far background into foreground edges during strong displacement
   float sampleD = texture(u_depthTex, sampleUv).r;
-  if (d > holeDepth - depthBand * 0.5 && sampleD < d - 0.22) {
+  if (d > bestHoleDepth - depthBand * 0.5 && sampleD < d - 0.22) {
     sampleUv = mix(v_uv, sampleUv, 0.25);
   }
 
@@ -144,10 +173,49 @@ void main() {
 
   if (u_heatmapAlpha > 0.001) {
     vec3 heat = turboColormap(d);
-    // Draw subtle white contour line at the emitter hole's depth plane
-    float contour = 1.0 - smoothstep(0.006, 0.016, abs(d - holeDepth));
+    // Draw subtle white contour line at each emitter hole's depth plane
+    float contour = 0.0;
+    for (int i = 0; i < 10; i++) {
+      if (i >= hCount) break;
+      contour = max(contour, 1.0 - smoothstep(0.006, 0.016, abs(d - u_holes[i].z)));
+    }
     heat = mix(heat, vec3(1.0, 1.0, 1.0), contour * 0.85);
     col.rgb = mix(col.rgb, heat, u_heatmapAlpha);
+  }
+
+  // Real-time 3D virtual depth-slice plane preview while adjusting depthOffset:
+  // - Scene behind planeZ (d < planeZ, where gas will appear) shows a translucent cyan 3D grid plane.
+  // - Foreground in front of planeZ (d > planeZ, which occludes gas) pokes cleanly through untouched.
+  // - Intersection contour (d ≈ planeZ) glows with a crisp golden-white laser slice line.
+  if (u_planePreview.x > 0.001) {
+    float pAlpha = u_planePreview.x;
+    float planeZ = u_planePreview.y;
+    float diff = planeZ - d;
+    float behindMask = smoothstep(-0.012, 0.012, diff);
+
+    // Resolution-independent anti-aliased 3D virtual grid via fwidth()
+    vec2 gMajor = v_uv * vec2(u_holeInfo.w, 1.0) * 18.0;
+    vec2 cellMajor = abs(fract(gMajor - 0.5) - 0.5) / max(fwidth(gMajor), vec2(0.0001));
+    float majorLine = 1.0 - min(min(cellMajor.x, cellMajor.y), 1.0);
+
+    vec2 gMinor = gMajor * 2.0;
+    vec2 cellMinor = abs(fract(gMinor - 0.5) - 0.5) / max(fwidth(gMinor), vec2(0.0001));
+    float minorLine = (1.0 - min(min(cellMinor.x, cellMinor.y), 1.0)) * 0.4;
+
+    float grid = max(majorLine, minorLine);
+    float sliceContour = 1.0 - smoothstep(0.004, 0.018, abs(diff));
+    float depthFade = 0.72 + 0.28 * smoothstep(0.0, 0.35, max(0.0, diff));
+
+    vec3 planeCol = mix(vec3(0.14, 0.68, 0.96), vec3(0.78, 0.96, 1.0), grid * 0.75);
+    float planeFill = behindMask * (0.28 + grid * 0.26) * depthFade;
+    col.rgb = mix(col.rgb, planeCol, planeFill * pAlpha);
+
+    // Soft cast shadow just behind foreground cutouts to heighten 3D plane separation
+    float rimShadow = (1.0 - smoothstep(0.0, 0.045, max(0.0, diff))) * behindMask;
+    col.rgb *= 1.0 - rimShadow * 0.16 * pAlpha;
+
+    // Bright laser intersection contour where the virtual plane slices scene objects
+    col.rgb = mix(col.rgb, vec3(1.0, 0.95, 0.68), sliceContour * 0.92 * pAlpha);
   }
 
   outColor = col;
@@ -210,21 +278,46 @@ void main() {
     rgb = mix(rgb, rgb * shade + vec3(rim), vol);
   }
 
-  // 2. Scene depth occlusion & soft surface intersection feathering
+  // 2. Scene depth occlusion with 4x sub-pixel RGSS anti-aliasing + continuous RG8 Gaussian feather
   if (u_depthParams.x > 0.5 && u_depthParams.w > 0.5) {
     vec2 sceneUv = (v_worldPos - u_imgRect.xy) / max(u_imgRect.zw, vec2(1.0));
     if (sceneUv.x >= 0.0 && sceneUv.x <= 1.0 && sceneUv.y >= 0.0 && sceneUv.y <= 1.0) {
-      float sceneD = texture(u_depthTex, sceneUv).r;
       float partZ = v_extra.z;
-      float diff = partZ - sceneD;
       float soft = max(0.008, u_depthParams.y);
-      float vis = smoothstep(-soft, soft, diff);
+      float softNorm = clamp((soft - 0.01) / 0.14, 0.0, 1.0);
+      vec2 texel = 1.0 / max(u_imgRect.zw, vec2(1.0));
+
+      // Tight 4x Rotated-Grid Supersampling within <= 0.65px (pure sub-pixel AA, zero ghost stripes)
+      vec2 rg0 = texture(u_depthTex, clamp(sceneUv + vec2( 0.25,  0.60) * texel, vec2(0.0), vec2(1.0))).rg;
+      vec2 rg1 = texture(u_depthTex, clamp(sceneUv + vec2(-0.25, -0.60) * texel, vec2(0.0), vec2(1.0))).rg;
+      vec2 rg2 = texture(u_depthTex, clamp(sceneUv + vec2( 0.60, -0.25) * texel, vec2(0.0), vec2(1.0))).rg;
+      vec2 rg3 = texture(u_depthTex, clamp(sceneUv + vec2(-0.60,  0.25) * texel, vec2(0.0), vec2(1.0))).rg;
+
+      // R = crisp RGB-guided full-res depth; G = true continuous Gaussian-blurred depth
+      float blurMix = softNorm * softNorm * 0.92 + softNorm * 0.08;
+      float effSoft = soft * mix(1.0, 1.85, softNorm);
+
+      float d0 = mix(rg0.r, rg0.g, blurMix);
+      float d1 = mix(rg1.r, rg1.g, blurMix);
+      float d2 = mix(rg2.r, rg2.g, blurMix);
+      float d3 = mix(rg3.r, rg3.g, blurMix);
+
+      float vis = 0.25 * (
+        smoothstep(-effSoft, effSoft, partZ - d0) +
+        smoothstep(-effSoft, effSoft, partZ - d1) +
+        smoothstep(-effSoft, effSoft, partZ - d2) +
+        smoothstep(-effSoft, effSoft, partZ - d3)
+      );
+
+      // Gentle perceptual falloff keeps feather smooth even under dense multi-particle stacks
+      vis = pow(clamp(vis, 0.0, 1.0), mix(1.0, 2.0, softNorm));
       alpha *= vis;
       if (alpha <= 0.002) discard;
 
-      // Ambient contact shadow where smoke hugs or emerges behind a body silhouette
-      float contact = 1.0 - smoothstep(0.0, soft * 3.0, abs(diff));
-      rgb *= 1.0 - contact * 0.24 * max(0.35, vol);
+      // Soft ambient contact shading driven by continuous Gaussian depth
+      float smoothD = 0.25 * (rg0.g + rg1.g + rg2.g + rg3.g);
+      float contact = (1.0 - smoothstep(0.0, max(effSoft, 0.035) * 2.5, abs(partZ - smoothD))) * vis;
+      rgb *= 1.0 - contact * 0.14 * max(0.35, vol);
     }
   }
 
@@ -294,6 +387,8 @@ export class StageRenderer {
   readonly gl: WebGL2RenderingContext | null;
   readonly ctx2d: CanvasRenderingContext2D | null = null;
   readonly isWebGL: boolean;
+  readonly requestedPowerPreference: GpuPowerPreference;
+  readonly gpuRendererInfo: string;
 
   // Standard sprite batch pipeline
   private program: WebGLProgram | null = null;
@@ -307,8 +402,12 @@ export class StageRenderer {
   private uDepthImgTexLoc: WebGLUniformLocation | null = null;
   private uDepthImgDepthLoc: WebGLUniformLocation | null = null;
   private uHoleInfoLoc: WebGLUniformLocation | null = null;
+  private uHoleCountLoc: WebGLUniformLocation | null = null;
+  private uHolesLoc: WebGLUniformLocation | null = null;
   private uShakeInfoLoc: WebGLUniformLocation | null = null;
   private uHeatmapAlphaLoc: WebGLUniformLocation | null = null;
+  private uPlanePreviewLoc: WebGLUniformLocation | null = null;
+  private holesUniformData = new Float32Array(40);
 
   // Depth-occluded 3D volumetric particle batch pipeline
   private depthPartProgram: WebGLProgram | null = null;
@@ -327,26 +426,34 @@ export class StageRenderer {
   private depthQuadCount = 0;
   private currentTex: WebGLTexture | null = null;
   private currentAdditive = false;
+  private clipActive2d = false;
   private view: ViewRect = { x: 0, y: 0, w: 1024, h: 768 };
 
   private textures = new Map<string, TextureAsset>();
   private shapeTextures: (TextureAsset | null)[] = new Array(14).fill(null);
 
-  constructor(canvas: HTMLCanvasElement) {
+  constructor(canvas: HTMLCanvasElement, powerPreference: GpuPowerPreference = 'default') {
     this.canvas = canvas;
+    this.requestedPowerPreference = powerPreference;
     const gl = canvas.getContext('webgl2', {
       alpha: false,
       antialias: true,
       premultipliedAlpha: false,
       preserveDrawingBuffer: true,
+      powerPreference,
     });
     if (gl) {
       this.gl = gl;
       this.isWebGL = true;
+      const dbg = gl.getExtension('WEBGL_debug_renderer_info');
+      const unmasked = dbg ? gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : null;
+      const fallback = gl.getParameter(gl.RENDERER);
+      this.gpuRendererInfo = String(unmasked || fallback || 'WebGL2 GPU');
       this.initGL(gl);
     } else {
       this.gl = null;
       this.isWebGL = false;
+      this.gpuRendererInfo = t('gpu.noWebGl2');
       this.ctx2d = canvas.getContext('2d');
     }
   }
@@ -375,6 +482,8 @@ export class StageRenderer {
     // 1. Standard sprite batch program
     this.program = this.compileProgram(gl, VS_SRC, FS_SRC);
     this.uViewLoc = gl.getUniformLocation(this.program, 'u_view');
+    gl.useProgram(this.program);
+    gl.uniform1i(gl.getUniformLocation(this.program, 'u_tex'), 0);
 
     const vao = gl.createVertexArray()!;
     gl.bindVertexArray(vao);
@@ -399,8 +508,11 @@ export class StageRenderer {
     this.uDepthImgTexLoc = gl.getUniformLocation(this.depthImgProgram, 'u_tex');
     this.uDepthImgDepthLoc = gl.getUniformLocation(this.depthImgProgram, 'u_depthTex');
     this.uHoleInfoLoc = gl.getUniformLocation(this.depthImgProgram, 'u_holeInfo');
+    this.uHoleCountLoc = gl.getUniformLocation(this.depthImgProgram, 'u_holeCount');
+    this.uHolesLoc = gl.getUniformLocation(this.depthImgProgram, 'u_holes[0]');
     this.uShakeInfoLoc = gl.getUniformLocation(this.depthImgProgram, 'u_shakeInfo');
     this.uHeatmapAlphaLoc = gl.getUniformLocation(this.depthImgProgram, 'u_heatmapAlpha');
+    this.uPlanePreviewLoc = gl.getUniformLocation(this.depthImgProgram, 'u_planePreview');
 
     // 3. Depth-occluded 3D volumetric particle program
     this.depthPartProgram = this.compileProgram(gl, VS_DEPTH_PART_SRC, FS_DEPTH_PART_SRC);
@@ -442,19 +554,108 @@ export class StageRenderer {
     gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
   }
 
-  /** Uploads a single-channel 0..255 DepthMapData as an R8 linear-filtered WebGL2 texture. */
+  /**
+   * Builds a 2-channel RG8 depth texture:
+   * - R = crisp full-resolution RGB-guided depth (exact silhouette)
+   * - G = continuous multi-pass Gaussian-blurred depth (zero-banding spatial feather)
+   */
   createDepthTexture(map: DepthMapData): WebGLTexture | null {
     const gl = this.gl;
     if (!gl) return null;
+
+    const w = map.width;
+    const h = map.height;
+    const src = map.data;
+    const rg = new Uint8Array(w * h * 2);
+
+    if (w >= 8 && h >= 8) {
+      // Fast half-res 3-pass separable box blur (~true Gaussian sigma ~5px, runs in <5ms)
+      const bw = Math.max(4, Math.round(w * 0.5));
+      const bh = Math.max(4, Math.round(h * 0.5));
+      let cur = new Float32Array(bw * bh);
+      let tmp = new Float32Array(bw * bh);
+      const sx = (w - 1) / Math.max(1, bw - 1);
+      const sy = (h - 1) / Math.max(1, bh - 1);
+      for (let y = 0; y < bh; y++) {
+        const py = Math.min(h - 1, Math.round(y * sy)) * w;
+        const row = y * bw;
+        for (let x = 0; x < bw; x++) {
+          cur[row + x] = src[py + Math.min(w - 1, Math.round(x * sx))];
+        }
+      }
+
+      const r = Math.max(2, Math.round(Math.max(bw, bh) * 0.0065));
+      for (let pass = 0; pass < 3; pass++) {
+        // Horizontal
+        for (let y = 0; y < bh; y++) {
+          const row = y * bw;
+          let sum = 0;
+          let cnt = 0;
+          const endInit = Math.min(r, bw - 1);
+          for (let x = 0; x <= endInit; x++) { sum += cur[row + x]; cnt++; }
+          for (let x = 0; x < bw; x++) {
+            tmp[row + x] = sum / cnt;
+            if (x + r + 1 < bw) { sum += cur[row + x + r + 1]; cnt++; }
+            if (x - r >= 0) { sum -= cur[row + x - r]; cnt--; }
+          }
+        }
+        // Vertical
+        for (let x = 0; x < bw; x++) {
+          let sum = 0;
+          let cnt = 0;
+          const endInit = Math.min(r, bh - 1);
+          for (let y = 0; y <= endInit; y++) { sum += tmp[y * bw + x]; cnt++; }
+          for (let y = 0; y < bh; y++) {
+            cur[y * bw + x] = sum / cnt;
+            if (y + r + 1 < bh) { sum += tmp[(y + r + 1) * bw + x]; cnt++; }
+            if (y - r >= 0) { sum -= tmp[(y - r) * bw + x]; cnt--; }
+          }
+        }
+      }
+
+      // Bilinearly upsample smooth channel into G alongside crisp R
+      const ux = (bw - 1) / Math.max(1, w - 1);
+      const uy = (bh - 1) / Math.max(1, h - 1);
+      for (let y = 0; y < h; y++) {
+        const fy = y * uy;
+        const y0 = fy | 0;
+        const y1 = Math.min(bh - 1, y0 + 1);
+        const ty = fy - y0;
+        const r0 = y0 * bw;
+        const r1 = y1 * bw;
+        const dstRow = y * w;
+        for (let x = 0; x < w; x++) {
+          const fx = x * ux;
+          const x0 = fx | 0;
+          const x1 = Math.min(bw - 1, x0 + 1);
+          const tx = fx - x0;
+          const top = cur[r0 + x0] + (cur[r0 + x1] - cur[r0 + x0]) * tx;
+          const bot = cur[r1 + x0] + (cur[r1 + x1] - cur[r1 + x0]) * tx;
+          const smoothV = Math.round(top + (bot - top) * ty);
+          const idx = dstRow + x;
+          rg[idx * 2] = src[idx];
+          rg[idx * 2 + 1] = smoothV < 0 ? 0 : smoothV > 255 ? 255 : smoothV;
+        }
+      }
+    } else {
+      for (let i = 0; i < w * h; i++) {
+        rg[i * 2] = src[i];
+        rg[i * 2 + 1] = src[i];
+      }
+    }
+
     const tex = gl.createTexture()!;
+    gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, tex);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, map.width, map.height, 0, gl.RED, gl.UNSIGNED_BYTE, map.data);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RG8, w, h, 0, gl.RG, gl.UNSIGNED_BYTE, rg);
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
+    gl.bindTexture(gl.TEXTURE_2D, null);
+    this.currentTex = null;
     return tex;
   }
 
@@ -466,6 +667,7 @@ export class StageRenderer {
     const gl = this.gl;
     if (!gl) return null;
     const tex = gl.createTexture()!;
+    gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, tex);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
@@ -473,6 +675,8 @@ export class StageRenderer {
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
     gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, 0);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, src);
+    gl.bindTexture(gl.TEXTURE_2D, null);
+    this.currentTex = null;
     return tex;
   }
 
@@ -692,6 +896,42 @@ export class StageRenderer {
     this.view = view;
   }
 
+  /** Clips subsequent draws to a world-space rectangle (e.g. image bounds); pass null to clear. */
+  setWorldClipRect(rect: ViewRect | null): void {
+    this.flush();
+    if (this.gl) {
+      const gl = this.gl;
+      if (!rect) {
+        gl.disable(gl.SCISSOR_TEST);
+        return;
+      }
+      const vw = Math.max(1e-4, this.view.w);
+      const vh = Math.max(1e-4, this.view.h);
+      const cw = this.canvas.width;
+      const ch = this.canvas.height;
+      const clamp01 = (v: number) => (v < 0 ? 0 : v > 1 ? 1 : v);
+      const px0 = Math.round(clamp01((rect.x - this.view.x) / vw) * cw);
+      const px1 = Math.round(clamp01((rect.x + rect.w - this.view.x) / vw) * cw);
+      const pyTop = Math.round(clamp01((rect.y - this.view.y) / vh) * ch);
+      const pyBot = Math.round(clamp01((rect.y + rect.h - this.view.y) / vh) * ch);
+      gl.enable(gl.SCISSOR_TEST);
+      gl.scissor(px0, ch - pyBot, Math.max(0, px1 - px0), Math.max(0, pyBot - pyTop));
+    } else if (this.ctx2d) {
+      const ctx = this.ctx2d;
+      if (this.clipActive2d) {
+        ctx.restore();
+        this.clipActive2d = false;
+      }
+      if (rect) {
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(rect.x, rect.y, rect.w, rect.h);
+        ctx.clip();
+        this.clipActive2d = true;
+      }
+    }
+  }
+
   beginFrame(view: ViewRect): void {
     this.view = view;
     this.quadCount = 0;
@@ -701,6 +941,7 @@ export class StageRenderer {
 
     if (this.gl) {
       const gl = this.gl;
+      gl.disable(gl.SCISSOR_TEST);
       gl.viewport(0, 0, this.canvas.width, this.canvas.height);
       gl.clearColor(GM.DEFAULT_BG_COLOR[0], GM.DEFAULT_BG_COLOR[1], GM.DEFAULT_BG_COLOR[2], 1.0);
       gl.clear(gl.COLOR_BUFFER_BIT);
@@ -769,6 +1010,20 @@ export class StageRenderer {
       params.holeDepth,
       asset.width / Math.max(1, asset.height),
     );
+    const holeList = params.holes && params.holes.length > 0
+      ? params.holes
+      : [{ uvX: params.holeUvX, uvY: params.holeUvY, depth: params.holeDepth }];
+    const hCount = Math.min(10, holeList.length);
+    for (let i = 0; i < hCount; i++) {
+      const h = holeList[i];
+      const base = i * 4;
+      this.holesUniformData[base] = h.uvX;
+      this.holesUniformData[base + 1] = h.uvY;
+      this.holesUniformData[base + 2] = h.depth;
+      this.holesUniformData[base + 3] = 0;
+    }
+    gl.uniform1i(this.uHoleCountLoc, hCount);
+    gl.uniform4fv(this.uHolesLoc, this.holesUniformData);
     gl.uniform4f(
       this.uShakeInfoLoc,
       params.shakeUvX,
@@ -777,6 +1032,7 @@ export class StageRenderer {
       params.focus,
     );
     gl.uniform1f(this.uHeatmapAlphaLoc, params.heatmapAlpha);
+    gl.uniform2f(this.uPlanePreviewLoc, params.planePreviewAlpha, params.planeDepth);
 
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, asset.glTex);
@@ -931,8 +1187,7 @@ export class StageRenderer {
     const vx1 = vx0 + this.view.w;
     const vy1 = vy0 + this.view.h;
 
-    const perspStr = depthOpts?.perspectiveStrength ?? 0;
-    const refDepth = depthOpts?.refDepth ?? 0.5;
+    const depthSizeStr = depthOpts?.depthTex ? (depthOpts.depthSizeStrength ?? 0) : 0;
 
     for (let i = start; i !== end; i += step) {
       const p = list[i];
@@ -949,8 +1204,11 @@ export class StageRenderer {
       }
       if (effSize <= 0) continue;
 
-      // Subtle 3D perspective size modulation based on particle Z relative to hole depth
-      const perspScale = perspStr > 0 ? Math.max(0.45, Math.min(1.8, 1 + (p.z - refDepth) * perspStr * 1.4)) : 1.0;
+      // True camera-distance 3D perspective size scaling: nearer (z -> 1) grows larger, farther (z -> 0) shrinks smaller
+      const perspScale =
+        depthSizeStr > 0.001
+          ? Math.max(0.22, Math.min(3.2, Math.pow(2, (p.z - 0.5) * depthSizeStr * 2.2)))
+          : 1.0;
 
       let asset: TextureAsset | null = null;
       if (t.spriteKey) {
@@ -1073,7 +1331,11 @@ export class StageRenderer {
   endFrame(): void {
     this.flush();
     if (this.gl) {
+      this.gl.disable(this.gl.SCISSOR_TEST);
       this.gl.bindVertexArray(null);
+    } else if (this.ctx2d && this.clipActive2d) {
+      this.ctx2d.restore();
+      this.clipActive2d = false;
     }
   }
 
