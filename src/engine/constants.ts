@@ -190,6 +190,8 @@ export const MODE_TITLES = [
   '5 · 趣味特效',
 ] as const;
 
+export type GpuPowerPreference = 'default' | 'high-performance' | 'low-power';
+
 export interface IniConfig {
   formWidth: number;
   formHeight: number;
@@ -217,6 +219,8 @@ export interface IniConfig {
   globalParticleScale: number;
   scaleByResolution: boolean;
   globalParticleAlpha: number;
+  clipParticlesToImage: boolean;
+  gpuPreference: GpuPowerPreference;
 }
 
 export const DEFAULT_INI: IniConfig = {
@@ -245,4 +249,6 @@ export const DEFAULT_INI: IniConfig = {
   globalParticleScale: 1.0,
   scaleByResolution: true,
   globalParticleAlpha: 1.0,
+  clipParticlesToImage: true,
+  gpuPreference: 'default',
 };

@@ -17,7 +17,9 @@ import {
 } from './fartSynth';
 
 export interface DepthSettings {
+  enabled: boolean;
   autoEstimate: boolean;
+  autoEstimateManualOff: boolean;
   remoteHost: string;
   dtype: 'q8' | 'fp16';
   preferWebGPU: boolean;
@@ -28,13 +30,17 @@ export interface DepthSettings {
   depthOffset: number; // -0.25..+0.25 relative to hole depth
   occlusionSoftness: number; // 0.01..0.15
   volumetricStrength: number; // 0..1 (3D puff lighting)
-  depthDrift: number; // 0..1 (Z-axis drift & perspective scale)
+  depthDrift: number; // 0..1 (Z-axis drift)
+  depthSizeEnabled: boolean; // true = scale particles by 3D depth (near larger, far smaller)
+  depthSizeStrength: number; // 0..2 perspective size intensity
   showHeatmap: boolean;
 }
 
 export function createDefaultDepthSettings(): DepthSettings {
   return {
+    enabled: false,
     autoEstimate: false,
+    autoEstimateManualOff: false,
     remoteHost: HF_HOST_MODELSCOPE,
     dtype: 'q8',
     preferWebGPU: true,
@@ -46,6 +52,8 @@ export function createDefaultDepthSettings(): DepthSettings {
     occlusionSoftness: 0.045,
     volumetricStrength: 0.55,
     depthDrift: 0.45,
+    depthSizeEnabled: true,
+    depthSizeStrength: 0.85,
     showHeatmap: false,
   };
 }
@@ -80,14 +88,22 @@ export function getEffectiveCategoryRecipe(
   return resolveSynthParams({ ...def, seed: cfg.globalParams.seed });
 }
 
+export interface HoleColorOverride {
+  c1: RGB;
+  c2: RGB;
+}
+
 export interface Point2D {
   x: number;
   y: number;
+  color?: HoleColorOverride;
 }
 
 export interface HoleRecord {
   x: number;
   y: number;
+  color?: HoleColorOverride;
+  depthOffset?: number;
   extras: Point2D[]; // up to GM.EXTRA_HIP_HOLE_MAX (9)
 }
 
@@ -98,6 +114,23 @@ const LS_THEME_KEY = 'fgen_web_theme_v1';
 const LS_SYNTH_CFG_KEY = 'fgen_web_synth_cfg_v1';
 const LS_DEPTH_CFG_KEY = 'fgen_web_depth_cfg_v1';
 const LS_SESSION_KEY = 'fgen_web_session_v1';
+const LS_WELCOME_SEEN_KEY = 'fgen_web_welcome_seen_v1';
+
+export function hasSeenWelcomeLocal(): boolean {
+  try {
+    return localStorage.getItem(LS_WELCOME_SEEN_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+export function markWelcomeSeenLocal(): void {
+  try {
+    localStorage.setItem(LS_WELCOME_SEEN_KEY, '1');
+  } catch {
+    // ignore storage errors
+  }
+}
 
 export interface UserSessionState {
   currentMode: number;
@@ -477,6 +510,10 @@ export function parseIniText(text: string, base: IniConfig = DEFAULT_INI): IniCo
       if (key === 'GlobalParticleScale' && !Number.isNaN(num)) cfg.globalParticleScale = clamp(num, 0.15, 3.0);
       if (key === 'ScaleByResolution') cfg.scaleByResolution = bool;
       if (key === 'GlobalParticleAlpha' && !Number.isNaN(num)) cfg.globalParticleAlpha = clamp(num, 0.2, 1.0);
+      if (key === 'ClipParticlesToImage') cfg.clipParticlesToImage = bool;
+      if (key === 'GpuPreference' && (val === 'default' || val === 'high-performance' || val === 'low-power')) {
+        cfg.gpuPreference = val;
+      }
     } else if (section === 'Directory') {
       if (key === 'ReadRecursive') cfg.readRecursive = bool;
     } else if (section === 'Parameter') {
@@ -515,6 +552,8 @@ export function serializeIniText(cfg: IniConfig): string {
     `GlobalParticleScale=${cfg.globalParticleScale}`,
     `ScaleByResolution=${cfg.scaleByResolution ? 1 : 0}`,
     `GlobalParticleAlpha=${cfg.globalParticleAlpha}`,
+    `ClipParticlesToImage=${cfg.clipParticlesToImage ? 1 : 0}`,
+    `GpuPreference=${cfg.gpuPreference}`,
     '',
     '[Directory]',
     'ImageDir=.\\img',
@@ -558,7 +597,14 @@ export function loadHolesLocal(): Map<string, HoleRecord> | null {
     if (!raw) return null;
     const obj = JSON.parse(raw) as Record<string, HoleRecord>;
     const m = new Map<string, HoleRecord>();
-    for (const [k, v] of Object.entries(obj)) m.set(k, v);
+    for (const [k, v] of Object.entries(obj)) {
+      if (typeof v.depthOffset === 'number' && Number.isFinite(v.depthOffset)) {
+        v.depthOffset = clamp(Math.round(v.depthOffset * 100) / 100, -0.25, 0.25);
+      } else {
+        delete v.depthOffset;
+      }
+      m.set(k, v);
+    }
     return m;
   } catch {
     return null;
@@ -678,7 +724,9 @@ export function loadDepthSettingsLocal(): DepthSettings {
     // Migrate broken hf-mirror.com (which 302-redirects ONNX LFS to blocked xethub.hf.co) to ModelScope CN CDN
     const remoteHost = rawHost.includes('hf-mirror.com') ? HF_HOST_MODELSCOPE : rawHost;
     return {
+      enabled: Boolean(p.enabled),
       autoEstimate: Boolean(p.autoEstimate),
+      autoEstimateManualOff: Boolean(p.autoEstimateManualOff),
       remoteHost,
       dtype: p.dtype === 'fp16' ? 'fp16' : 'q8',
       preferWebGPU: p.preferWebGPU !== false,
@@ -690,6 +738,8 @@ export function loadDepthSettingsLocal(): DepthSettings {
       occlusionSoftness: clamp(Number(p.occlusionSoftness ?? def.occlusionSoftness), 0.01, 0.15),
       volumetricStrength: clamp(Number(p.volumetricStrength ?? def.volumetricStrength), 0, 1),
       depthDrift: clamp(Number(p.depthDrift ?? def.depthDrift), 0, 1),
+      depthSizeEnabled: p.depthSizeEnabled !== false,
+      depthSizeStrength: clamp(Number(p.depthSizeStrength ?? def.depthSizeStrength), 0, 2),
       showHeatmap: Boolean(p.showHeatmap),
     };
   } catch {
