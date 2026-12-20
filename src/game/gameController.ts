@@ -10,16 +10,22 @@ import {
   PsDistr,
   PsForce,
   PsShape,
-  SHAKE_MODE_NAMES,
   SOUND_CATEGORIES,
   type IniConfig,
   type RGB,
   type SoundCategoryKey,
 } from '../engine/constants';
 import {
+  getPatternName,
+  getShakeModeName,
+  getSoundCategoryLabel,
+  t,
+} from '../i18n';
+import {
   DepthEstimatorService,
   depthMapToPngDataUrl,
   imageToDepthMap,
+  refineDepthWithGuidedFilter,
   sampleDepthBilinear,
   type DepthMapData,
   type DepthStatus,
@@ -66,6 +72,7 @@ import {
   serializeSavText,
   stripF8,
   type DepthSettings,
+  type HoleColorOverride,
   type HoleRecord,
   type Point2D,
   type SeSourceMode,
@@ -83,7 +90,6 @@ import {
   buildAllGasPartTypes,
   createHeartPt,
   createSoulPt,
-  PATTERN_NAMES,
   prepareModePattern,
   setPtColor,
   setPtColor2,
@@ -93,6 +99,7 @@ import {
 export interface LoadedImageItem {
   name: string; // may include [F8]
   storageId?: string; // present for user-uploaded images persisted in IndexedDB
+  objectUrl?: string; // retained blob URL for uploaded images (revoked on remove/reset)
   source: HTMLImageElement;
   opaqueTex: TextureAsset;
   chromaTex: TextureAsset | null; // lazily created on [F8]
@@ -126,27 +133,22 @@ const DEFAULT_IMAGE_HOLE_PRESETS: Record<
   string,
   { rx: number; ry: number; extras: { rx: number; ry: number }[] }
 > = {
-  'default.png': {
+  default: {
     rx: 191.67 / 768,
     ry: 1008.14 / 1360,
     extras: [],
   },
-  'default.jpg': {
-    rx: 191.67 / 768,
-    ry: 1008.14 / 1360,
-    extras: [],
-  },
-  'default2.png': {
+  default2: {
     rx: 905.0686400190622 / 1360,
     ry: 424.77746207449627 / 768,
     extras: [],
   },
-  'default3.png': {
+  default3: {
     rx: 499.7042923080453 / 1024,
     ry: 644.7549364613747 / 1024,
     extras: [],
   },
-  'default4.png': {
+  default4: {
     rx: 773.6585147062199 / 1360,
     ry: 582.1237963306628 / 768,
     extras: [
@@ -165,6 +167,7 @@ export class GameController {
   readonly ps: PartSystem;
   readonly ps2: PartSystem;
   pts!: GasPartTypes;
+  private allPtSet = new Set<number>();
 
   // Config & persistence
   ini: IniConfig = { ...DEFAULT_INI };
@@ -174,13 +177,17 @@ export class GameController {
   depthSettings: DepthSettings = createDefaultDepthSettings();
   readonly depthService = new DepthEstimatorService();
   depthBusy = false;
+  private depthPendingItem: LoadedImageItem | null = null;
   lastSynthSeed = 0;
   onDepthStatus: ((st: DepthStatus) => void) | null = null;
 
-  // Depth-aware localized elastic shake state
+  // Depth-aware localized elastic shake & virtual plane preview state
   private depthShakeUvX = 0;
   private depthShakeUvY = 0;
   private depthShakePulse = 0;
+  private depthPlaneHolding = false;
+  private depthPlaneHoldFrames = 0;
+  private depthPlaneAlpha = 0;
 
   // Images & backgrounds
   images: LoadedImageItem[] = [];
@@ -236,7 +243,7 @@ export class GameController {
   gasColor2: RGB = [...DEFAULT_COLOR_2];
   useCustomColor = false;
   debugMessage = 'debug!';
-  lastGasName = PATTERN_NAMES[0][1];
+  lastGasName = getPatternName(0, 1);
 
   // Emit state
   emitParticle: boolean[] = new Array(GM.GAS_PATTERN_MAX).fill(false);
@@ -274,6 +281,7 @@ export class GameController {
   // Shaker
   shakable: 0 | 1 | 2 | 3 | 4 = 0;
   private shakeAlarm = -1;
+  private shakePreviewing = false;
 
   // AutoFire
   autoEmit = false;
@@ -317,7 +325,12 @@ export class GameController {
   onUiDirty: (() => void) | null = null;
 
   constructor(canvas: HTMLCanvasElement) {
-    this.renderer = new StageRenderer(canvas);
+    const savedPref = loadIniLocal()?.gpuPreference ?? DEFAULT_INI.gpuPreference;
+    const gpuPref =
+      savedPref === 'high-performance' || savedPref === 'low-power' || savedPref === 'default'
+        ? savedPref
+        : 'default';
+    this.renderer = new StageRenderer(canvas, gpuPref);
     this.audio = new AudioEngine(GM.VOICE_MAX);
     this.ps = new PartSystem(this.registry, -1, false);
     this.ps2 = new PartSystem(this.registry, -0.9, false);
@@ -389,6 +402,7 @@ export class GameController {
         this.images.push({
           name: rec.name,
           storageId: rec.id,
+          objectUrl: url,
           source: img,
           opaqueTex: tex,
           chromaTex: null,
@@ -398,8 +412,6 @@ export class GameController {
           height: img.naturalHeight,
         });
       } catch {
-        // skip corrupted blob
-      } finally {
         URL.revokeObjectURL(url);
       }
     }
@@ -446,7 +458,7 @@ export class GameController {
       if (saved) {
         this.currentMode = saved.currentMode;
         this.currentPattern = saved.currentPattern;
-        this.lastGasName = PATTERN_NAMES[this.currentMode]?.[this.currentPattern] ?? PATTERN_NAMES[0][1];
+        this.lastGasName = getPatternName(this.currentMode, this.currentPattern);
         this.gasNumScale = saved.gasNumScale;
         this.gasSizeScale = saved.gasSizeScale;
         this.gasSpeedScale = saved.gasSpeedScale;
@@ -526,7 +538,13 @@ export class GameController {
     saveSynthConfigLocal(this.synthConfig);
     saveDepthSettingsLocal(this.depthSettings);
     this.saveSessionState();
-    this.showOsd('已保存全部参数与自定义素材');
+    this.showOsd(t('osd.savedAll'));
+    this.notifyUi();
+  }
+
+  refreshLocalizedState(): void {
+    this.lastGasName = getPatternName(this.currentMode, this.currentPattern);
+    this.updateDocumentTitle();
     this.notifyUi();
   }
 
@@ -593,6 +611,7 @@ export class GameController {
     this.ps.clearParticles();
     this.ps2.clearParticles();
     this.pts = buildAllGasPartTypes(this.registry, this.roomSpeed);
+    this.allPtSet = new Set(this.pts.allPtList);
 
     this.hipEm = this.ps.createEmitter();
     this.hipEmEx = [];
@@ -671,6 +690,7 @@ export class GameController {
       this.images.push({
         name: file.name,
         storageId,
+        objectUrl: url,
         source: img,
         opaqueTex: tex,
         chromaTex: null,
@@ -688,10 +708,11 @@ export class GameController {
       if (selectImmediately) {
         this.selectImage(this.images.length - 1, true);
       }
-      this.showOsd(`已导入并保存：${file.name}`);
+      this.showOsd(t('osd.importedImg', { name: file.name }));
       this.notifyUi();
-    } finally {
+    } catch (err) {
       URL.revokeObjectURL(url);
+      throw err;
     }
   }
 
@@ -710,7 +731,7 @@ export class GameController {
         createdAt: Date.now(),
       });
       this.saveSessionState();
-      this.showOsd(`已导入背景：${file.name}`);
+      this.showOsd(t('osd.importedBg', { name: file.name }));
       this.notifyUi();
     } finally {
       URL.revokeObjectURL(url);
@@ -726,7 +747,7 @@ export class GameController {
       if (this.victimStatus === 0) this.victimStatus = 1;
       void saveUserMouseAsset(file.name, file);
       this.saveSessionState();
-      this.showOsd(`已加载鼠标图像：${file.name}`);
+      this.showOsd(t('osd.loadedMouse', { name: file.name }));
       this.notifyUi();
     } finally {
       URL.revokeObjectURL(url);
@@ -743,7 +764,7 @@ export class GameController {
     this.renderer.canvas.style.cursor = 'default';
     void deleteUserMouseAsset();
     this.saveSessionState();
-    this.showOsd('已清除自定义鼠标图像');
+    this.showOsd(t('osd.clearedMouse'));
     this.notifyUi();
   }
 
@@ -771,14 +792,31 @@ export class GameController {
     this.touka = item.name.includes('[F8]');
     if (this.touka) this.ensureChromaTex(item);
 
-    // Load saved primary + extra holes
+    // Load saved primary + extra holes & per-image 3D depth offset
     const key = stripF8(item.name);
     const saved = this.holesMap.get(key);
+    const defaultDepthOffset = createDefaultDepthSettings().depthOffset;
     if (saved) {
-      this.primaryHole = { x: saved.x, y: saved.y };
-      this.extraHoles = saved.extras.map((p) => ({ ...p }));
+      this.primaryHole = {
+        x: saved.x,
+        y: saved.y,
+        color: saved.color
+          ? { c1: [...saved.color.c1] as RGB, c2: [...saved.color.c2] as RGB }
+          : undefined,
+      };
+      this.extraHoles = saved.extras.map((p) => ({
+        x: p.x,
+        y: p.y,
+        color: p.color
+          ? { c1: [...p.color.c1] as RGB, c2: [...p.color.c2] as RGB }
+          : undefined,
+      }));
+      this.depthSettings.depthOffset =
+        typeof saved.depthOffset === 'number' && Number.isFinite(saved.depthOffset)
+          ? clamp(Math.round(saved.depthOffset * 100) / 100, -0.25, 0.25)
+          : defaultDepthOffset;
     } else {
-      const preset = DEFAULT_IMAGE_HOLE_PRESETS[key];
+      const preset = DEFAULT_IMAGE_HOLE_PRESETS[key.replace(/\.[^.]+$/, '')];
       if (preset) {
         this.primaryHole = {
           x: Number((preset.rx * item.width).toFixed(2)),
@@ -792,6 +830,7 @@ export class GameController {
         this.primaryHole = { x: Math.round(item.width / 2), y: Math.round(item.height / 2) };
         this.extraHoles = [];
       }
+      this.depthSettings.depthOffset = defaultDepthOffset;
       this.holesMap.set(key, {
         x: this.primaryHole.x,
         y: this.primaryHole.y,
@@ -824,48 +863,90 @@ export class GameController {
   }
 
   private attachDepthMap(item: LoadedImageItem, map: DepthMapData): void {
+    const refined = refineDepthWithGuidedFilter(map, item.source);
     if (item.depthTex) this.renderer.deleteDepthTexture(item.depthTex);
-    item.depthMap = map;
-    item.depthTex = this.renderer.createDepthTexture(map);
+    item.depthMap = refined;
+    item.depthTex = this.renderer.createDepthTexture(refined);
     this.notifyUi();
   }
 
   private async tryLoadCachedOrAutoDepth(item: LoadedImageItem): Promise<void> {
-    if (item.depthMap) return;
+    if (item.depthMap && item.depthTex) return;
+    if (item.depthMap && !item.depthTex) {
+      item.depthTex = this.renderer.createDepthTexture(item.depthMap);
+      this.notifyUi();
+      return;
+    }
     const key = this.getDepthCacheKey(item);
     const cached = await this.depthService.loadCached(key);
     if (cached) {
       this.attachDepthMap(item, cached);
       return;
     }
-    if (this.depthSettings.autoEstimate && !this.depthBusy && this.currentImage === item) {
-      await this.estimateCurrentImageDepth(false);
+    if (this.depthSettings.enabled && this.depthSettings.autoEstimate && this.currentImage === item) {
+      if (this.depthBusy) {
+        // Queue the newly switched image so it runs immediately once the in-flight inference finishes
+        this.depthPendingItem = item;
+      } else {
+        await this.estimateCurrentImageDepth(false);
+      }
     }
   }
 
   async estimateCurrentImageDepth(forceRecompute = false): Promise<boolean> {
     const item = this.currentImage;
-    if (!item || this.depthBusy) return false;
+    if (!item) return false;
+    if (this.depthBusy) {
+      this.depthPendingItem = item;
+      return false;
+    }
+    // Re-enable master switch when user explicitly asks to analyze depth
+    if (!this.depthSettings.enabled) {
+      this.depthSettings.enabled = true;
+      saveDepthSettingsLocal(this.depthSettings);
+    }
+    // Once user explicitly runs depth analysis, auto-enable switching continuity unless they manually turned it off
+    if (!this.depthSettings.autoEstimate && !this.depthSettings.autoEstimateManualOff) {
+      this.depthSettings.autoEstimate = true;
+      saveDepthSettingsLocal(this.depthSettings);
+    }
     this.depthBusy = true;
+    if (this.depthPendingItem === item) this.depthPendingItem = null;
     this.notifyUi();
     try {
       const map = await this.depthService.estimate(item.source, this.getDepthCacheKey(item), {
         remoteHost: this.depthSettings.remoteHost,
         dtype: this.depthSettings.dtype,
         preferWebGPU: this.depthSettings.preferWebGPU,
+        gpuPreference: this.ini.gpuPreference,
         forceRecompute,
       });
       this.attachDepthMap(item, map);
-      const tag = map.backend === 'cache' ? 'Cache' : `${map.backend.toUpperCase()} ${Math.round(map.elapsedMs)}ms`;
-      this.showOsd(`Depth Ready (${tag})`);
+      if (this.currentImage === item) {
+        const tag = map.backend === 'cache' ? t('depthDlg.tagCache') : `${map.backend.toUpperCase()} ${Math.round(map.elapsedMs)}ms`;
+        this.showOsd(t('osd.depthReady', { tag }));
+      }
       return true;
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      this.showOsd(`Depth Error: ${msg.slice(0, 40)}`);
+      this.showOsd(t('osd.depthError', { msg: msg.slice(0, 40) }));
       return false;
     } finally {
       this.depthBusy = false;
       this.notifyUi();
+      // If user switched images while busy, automatically process the latest active image now
+      const next = this.depthPendingItem ?? (this.depthSettings.enabled && this.depthSettings.autoEstimate ? this.currentImage : null);
+      this.depthPendingItem = null;
+      if (
+        next &&
+        next === this.currentImage &&
+        next !== item &&
+        !next.depthMap &&
+        this.depthSettings.enabled &&
+        this.depthSettings.autoEstimate
+      ) {
+        void this.tryLoadCachedOrAutoDepth(next);
+      }
     }
   }
 
@@ -878,7 +959,7 @@ export class GameController {
       const map = imageToDepthMap(img);
       this.attachDepthMap(item, map);
       await this.depthService.saveCached(this.getDepthCacheKey(item), map);
-      this.showOsd(`Imported Depth PNG: ${file.name}`);
+      this.showOsd(t('osd.depthImported', { name: file.name }));
     } finally {
       URL.revokeObjectURL(url);
     }
@@ -892,12 +973,80 @@ export class GameController {
     a.download = `${stripF8(item.name).replace(/\.[^.]+$/, '')}_depth.png`;
     a.href = url;
     a.click();
-    this.showOsd('Depth PNG Exported');
+    this.showOsd(t('osd.depthExported'));
   }
 
   saveDepthSettings(): void {
     saveDepthSettingsLocal(this.depthSettings);
     this.notifyUi();
+  }
+
+  setCurrentDepthOffset(val: number): void {
+    const clamped = clamp(Math.round(val * 100) / 100, -0.25, 0.25);
+    this.depthSettings.depthOffset = clamped;
+    const item = this.currentImage;
+    if (item) {
+      const key = stripF8(item.name);
+      const existing = this.holesMap.get(key);
+      if (existing) {
+        existing.depthOffset = clamped;
+      } else {
+        this.holesMap.set(key, {
+          x: this.primaryHole.x,
+          y: this.primaryHole.y,
+          color: this.primaryHole.color
+            ? { c1: [...this.primaryHole.color.c1] as RGB, c2: [...this.primaryHole.color.c2] as RGB }
+            : undefined,
+          depthOffset: clamped,
+          extras: this.extraHoles.map((p) => ({
+            x: p.x,
+            y: p.y,
+            color: p.color
+              ? { c1: [...p.color.c1] as RGB, c2: [...p.color.c2] as RGB }
+              : undefined,
+          })),
+        });
+      }
+      saveHolesLocal(this.holesMap);
+    }
+    saveDepthSettingsLocal(this.depthSettings);
+    this.notifyUi();
+  }
+
+  setDepthEnabled(enabled: boolean): void {
+    this.depthSettings.enabled = enabled;
+    if (!enabled) {
+      this.depthShakeUvX = 0;
+      this.depthShakeUvY = 0;
+      this.depthShakePulse = 0;
+      this.depthPlaneHolding = false;
+      this.depthPlaneHoldFrames = 0;
+      this.depthPlaneAlpha = 0;
+      this.depthPendingItem = null;
+    }
+    saveDepthSettingsLocal(this.depthSettings);
+    this.showOsd(enabled ? t('osd.depthEnabled') : t('osd.depthDisabled'));
+    this.notifyUi();
+    if (enabled && this.currentImage && !this.currentImage.depthMap) {
+      void this.tryLoadCachedOrAutoDepth(this.currentImage);
+    }
+  }
+
+  toggleDepthEnabled(): void {
+    this.setDepthEnabled(!this.depthSettings.enabled);
+  }
+
+  setDepthPlanePreview(active: boolean): void {
+    this.depthPlaneHolding = active;
+    if (active) {
+      this.depthPlaneHoldFrames = Math.max(this.depthPlaneHoldFrames, 12);
+    } else {
+      this.depthPlaneHoldFrames = Math.min(this.depthPlaneHoldFrames, 10);
+    }
+  }
+
+  pulseDepthPlanePreview(frames = 26): void {
+    this.depthPlaneHoldFrames = Math.max(this.depthPlaneHoldFrames, frames);
   }
 
   getDepthAtWorld(wx: number, wy: number): number {
@@ -914,6 +1063,10 @@ export class GameController {
 
   hasCurrentDepthMap(): boolean {
     return Boolean(this.currentImage?.depthMap && this.currentImage?.depthTex);
+  }
+
+  isDepthEffectActive(): boolean {
+    return Boolean(this.depthSettings.enabled && this.hasCurrentDepthMap());
   }
 
   nextImage(): void {
@@ -936,10 +1089,10 @@ export class GameController {
         const dot = item.name.lastIndexOf('.');
         item.name = dot >= 0 ? `${item.name.slice(0, dot)}[F8]${item.name.slice(dot)}` : `${item.name}[F8]`;
       }
-      this.showOsd('[F8] Foreground Mode ON');
+      this.showOsd(t('osd.f8On'));
     } else {
       item.name = stripF8(item.name);
-      this.showOsd('[F8] Foreground Mode OFF');
+      this.showOsd(t('osd.f8Off'));
     }
     this.updateDocumentTitle();
     this.notifyUi();
@@ -949,7 +1102,7 @@ export class GameController {
     if (this.backgrounds.length === 0) return;
     this.curBgIndex = (this.curBgIndex + 1) % this.backgrounds.length;
     this.saveSessionState();
-    this.showOsd(`BG: ${this.backgrounds[this.curBgIndex].name}`);
+    this.showOsd(t('osd.bgSwitched', { name: this.backgrounds[this.curBgIndex].name }));
     this.notifyUi();
   }
 
@@ -958,10 +1111,11 @@ export class GameController {
     if (idx < 0 || idx >= this.images.length) return false;
     const removed = this.images.splice(idx, 1)[0];
     if (removed?.depthTex) this.renderer.deleteDepthTexture(removed.depthTex);
+    if (removed?.objectUrl) URL.revokeObjectURL(removed.objectUrl);
     if (removed?.storageId) void deleteUserImageAsset(removed.storageId);
     const nextIdx = Math.min(this.curImgIndex, this.images.length - 1);
     this.selectImage(nextIdx, false, true);
-    this.showOsd(`已移除图片：${removed.name}`);
+    this.showOsd(t('osd.imgRemoved', { name: removed.name }));
     return true;
   }
 
@@ -1097,7 +1251,7 @@ export class GameController {
     this.bgOffsetX = 0;
     this.bgOffsetY = 0;
     this.updateView(1.0);
-    this.showOsd('画面已居中');
+    this.showOsd(t('osd.viewCentered'));
     this.notifyUi();
   }
 
@@ -1121,7 +1275,7 @@ export class GameController {
     this.nowSetting = true;
     this.setHoleAlarm = -1;
     this.previewMarkers();
-    this.showOsd(extra ? '点击画面添加辅助发射点' : '点击画面设置主发射点');
+    this.showOsd(extra ? t('osd.placeExtra') : t('osd.placePrimary'));
     this.notifyUi();
   }
 
@@ -1132,15 +1286,90 @@ export class GameController {
     this.notifyUi();
   }
 
-  clearExtraHoles(): void {
+  private saveCurrentHoles(): void {
     const item = this.currentImage;
-    this.extraHoles = [];
-    if (item) {
-      const key = stripF8(item.name);
-      this.holesMap.set(key, { x: this.primaryHole.x, y: this.primaryHole.y, extras: [] });
-      saveHolesLocal(this.holesMap);
+    if (!item) return;
+    const key = stripF8(item.name);
+    const prevDepthOffset = this.holesMap.get(key)?.depthOffset;
+    this.holesMap.set(key, {
+      x: this.primaryHole.x,
+      y: this.primaryHole.y,
+      color: this.primaryHole.color
+        ? { c1: [...this.primaryHole.color.c1] as RGB, c2: [...this.primaryHole.color.c2] as RGB }
+        : undefined,
+      ...(typeof prevDepthOffset === 'number' && Number.isFinite(prevDepthOffset)
+        ? { depthOffset: prevDepthOffset }
+        : {}),
+      extras: this.extraHoles.map((p) => ({
+        x: p.x,
+        y: p.y,
+        color: p.color
+          ? { c1: [...p.color.c1] as RGB, c2: [...p.color.c2] as RGB }
+          : undefined,
+      })),
+    });
+    saveHolesLocal(this.holesMap);
+  }
+
+  getHoleColor(holeIndex: number): HoleColorOverride | undefined {
+    if (holeIndex === 0) return this.primaryHole.color;
+    return this.extraHoles[holeIndex - 1]?.color;
+  }
+
+  setHoleColor(holeIndex: number, c1: RGB, c2: RGB): void {
+    const target = holeIndex === 0 ? this.primaryHole : this.extraHoles[holeIndex - 1];
+    if (!target) return;
+    target.color = { c1: [...c1] as RGB, c2: [...c2] as RGB };
+    this.saveCurrentHoles();
+    this.notifyUi();
+  }
+
+  clearHoleColor(holeIndex: number): void {
+    const target = holeIndex === 0 ? this.primaryHole : this.extraHoles[holeIndex - 1];
+    if (!target) return;
+    delete target.color;
+    this.saveCurrentHoles();
+    this.notifyUi();
+  }
+
+  clearAllHoleColors(): void {
+    delete this.primaryHole.color;
+    for (const ex of this.extraHoles) delete ex.color;
+    this.saveCurrentHoles();
+    this.showOsd(t('osd.clearedHoleColors'));
+    this.notifyUi();
+  }
+
+  hasAnyHoleCustomColor(): boolean {
+    if (this.primaryHole.color) return true;
+    return this.extraHoles.some((ex) => Boolean(ex.color));
+  }
+
+  previewHoleMarker(holeIndex: number): void {
+    if (holeIndex === 0) {
+      this.markers.push({
+        x: this.primaryHole.x + this.bgOffsetX,
+        y: this.primaryHole.y + this.bgOffsetY,
+        frame: 0,
+        isExtra: false,
+      });
+    } else {
+      const ex = this.extraHoles[holeIndex - 1];
+      if (ex) {
+        this.markers.push({
+          x: ex.x + this.bgOffsetX,
+          y: ex.y + this.bgOffsetY,
+          frame: 0,
+          isExtra: true,
+        });
+      }
     }
-    this.showOsd('已清除所有辅助发射点');
+  }
+
+  clearExtraHoles(): void {
+    this.extraHoles = [];
+    this.saveCurrentHoles();
+    this.showOsd(t('osd.clearedExtraHoles'));
     this.notifyUi();
   }
 
@@ -1171,21 +1400,16 @@ export class GameController {
     if ((this.xHeld || this.settingExtraHole) && this.extraHoles.length < GM.EXTRA_HIP_HOLE_MAX) {
       this.extraHoles.push({ x: localX, y: localY });
       this.markers.push({ x: wx, y: wy, frame: 0, isExtra: true });
-      this.showOsd(`已添加辅助发射点 (${this.extraHoles.length}/${GM.EXTRA_HIP_HOLE_MAX})`);
+      this.showOsd(t('osd.addedExtraHole', { cur: this.extraHoles.length, max: GM.EXTRA_HIP_HOLE_MAX }));
     } else {
-      this.primaryHole = { x: localX, y: localY };
+      this.primaryHole = { x: localX, y: localY, color: this.primaryHole.color };
       this.nowSetting = false;
       this.settingExtraHole = false;
       this.markers.push({ x: wx, y: wy, frame: 0, isExtra: false });
-      this.showOsd('已更新主发射点');
+      this.showOsd(t('osd.updatedPrimaryHole'));
     }
 
-    this.holesMap.set(key, {
-      x: this.primaryHole.x,
-      y: this.primaryHole.y,
-      extras: this.extraHoles.map((p) => ({ ...p })),
-    });
-    saveHolesLocal(this.holesMap);
+    this.saveCurrentHoles();
     this.updateView(this.imgScale);
     this.notifyUi();
   }
@@ -1193,7 +1417,7 @@ export class GameController {
   // --- Mode / Pattern / Triggering ---
   cycleMode(delta = 1): void {
     this.currentMode = ((this.currentMode + delta) % GM.EMIT_MODE_MAX + GM.EMIT_MODE_MAX) % GM.EMIT_MODE_MAX;
-    this.lastGasName = PATTERN_NAMES[this.currentMode][this.currentPattern];
+    this.lastGasName = getPatternName(this.currentMode, this.currentPattern);
     this.saveSessionState();
     this.notifyUi();
   }
@@ -1210,7 +1434,7 @@ export class GameController {
     }
     this.currentMode = m;
     this.currentPattern = p;
-    this.lastGasName = PATTERN_NAMES[m][p];
+    this.lastGasName = getPatternName(m, p);
     this.saveSessionState();
     this.notifyUi();
   }
@@ -1223,7 +1447,7 @@ export class GameController {
     this.currentPattern = nextPat;
     this.emitParticle[this.currentPattern] = true;
     this.releaseAfterEmit[this.currentPattern] = false;
-    this.lastGasName = PATTERN_NAMES[this.currentMode][this.currentPattern];
+    this.lastGasName = getPatternName(this.currentMode, this.currentPattern);
     if (changed) this.saveSessionState();
     this.notifyUi();
   }
@@ -1242,13 +1466,13 @@ export class GameController {
     this.ps.clearParticles();
     this.ps2.clearParticles();
     this.audio.stopAll();
-    this.showOsd('已清空屏幕');
+    this.showOsd(t('osd.clearedAll'));
   }
 
   toggleReverseShot(): void {
     this.reverseShot = !this.reverseShot;
     this.saveSessionState();
-    this.showOsd(this.reverseShot ? '喷射方向：反向' : '喷射方向：朝向指针');
+    this.showOsd(this.reverseShot ? t('osd.dirReverse') : t('osd.dirForward'));
     this.notifyUi();
   }
 
@@ -1258,7 +1482,7 @@ export class GameController {
       this.registry.blend(pt, this.partBlend);
     }
     this.saveSessionState();
-    this.showOsd(this.partBlend ? '混合模式：发光叠加' : '混合模式：标准');
+    this.showOsd(this.partBlend ? t('osd.blendAdditive') : t('osd.blendNormal'));
     this.notifyUi();
   }
 
@@ -1282,7 +1506,7 @@ export class GameController {
       setPtColor(this.registry, pt);
     }
     this.saveSessionState();
-    this.showOsd('已恢复默认烟雾配色');
+    this.showOsd(t('osd.resetColors'));
     this.notifyUi();
   }
 
@@ -1292,14 +1516,13 @@ export class GameController {
   }
 
   getCurrentSeLabel(): string {
-    const key = this.getCurrentSeCategory();
-    return SOUND_CATEGORIES.find((c) => c.key === key)?.label ?? key;
+    return getSoundCategoryLabel(this.getCurrentSeCategory());
   }
 
   setSeSourceMode(mode: SeSourceMode): void {
     this.synthConfig.mode = mode;
     saveSynthConfigLocal(this.synthConfig);
-    const label = mode === 'synth' ? '音源：实时合成' : mode === 'mixed' ? '音源：合成+文件混播' : '音源：音频文件';
+    const label = mode === 'synth' ? t('osd.srcSynth') : mode === 'mixed' ? t('osd.srcMixed') : t('osd.srcFiles');
     this.showOsd(label);
     this.notifyUi();
   }
@@ -1415,12 +1638,12 @@ export class GameController {
       this.alm0 = 0;
       this.alm1 = 0;
       this.autoEmit = false;
-      this.showOsd('Auto Fire End...');
+      this.showOsd(t('osd.autoStop'));
     } else {
       this.autoEmit = true;
       this.slideshowAlarm = -1;
       this.alm0 = 5;
-      this.showOsd('Auto Fire Start!!');
+      this.showOsd(t('osd.autoStart'));
     }
     this.notifyUi();
   }
@@ -1435,10 +1658,10 @@ export class GameController {
     if (this.autoEmit) return;
     if (this.slideshowAlarm >= 0) {
       this.slideshowAlarm = -1;
-      this.showOsd('Slideshow End');
+      this.showOsd(t('osd.slideStop'));
     } else {
       this.slideshowAlarm = Math.round(this.roomSpeed * this.ini.slideshowInterval);
-      this.showOsd('Slideshow Start');
+      this.showOsd(t('osd.slideStart'));
     }
     this.notifyUi();
   }
@@ -1451,7 +1674,7 @@ export class GameController {
       m.clear();
       this.memoryMode = 1;
       this.playCount = 0;
-      this.showOsd('Record Start');
+      this.showOsd(t('osd.recStart'));
     } else {
       this.stopMemory();
     }
@@ -1463,7 +1686,7 @@ export class GameController {
     if (this.memoryMode === 0) {
       this.memoryMode = 2;
       this.playCount = 0;
-      this.showOsd('Play');
+      this.showOsd(t('osd.playStart'));
     } else {
       this.stopMemory();
     }
@@ -1476,7 +1699,7 @@ export class GameController {
       this.triggerPatternRelease(this.currentPattern);
     }
     this.memoryMode = 0;
-    this.showOsd('Stop');
+    this.showOsd(t('osd.recStop'));
     this.notifyUi();
   }
 
@@ -1489,9 +1712,22 @@ export class GameController {
   // --- Shaker ---
   setShakeMode(mode: 0 | 1 | 2 | 3 | 4): void {
     this.shakable = mode;
-    if (this.shakable !== 0) this.fartingTime = 3;
+    if (this.shakable !== 0) {
+      // Preview shake directly via shakeAlarm without mutating fartingTime (no unintended particle burst)
+      this.shakePreviewing = true;
+      this.shakeAlarm = Math.max(6, Math.round(this.roomSpeed * 0.35));
+    } else {
+      this.shakePreviewing = false;
+      this.shakeAlarm = -1;
+      this.depthShakeUvX = 0;
+      this.depthShakeUvY = 0;
+      this.depthShakePulse = 0;
+      this.bgOffsetX = 0;
+      this.bgOffsetY = 0;
+      this.updateView(this.imgScale);
+    }
     this.saveSessionState();
-    this.showOsd(`画面抖动：${SHAKE_MODE_NAMES[this.shakable]}`);
+    this.showOsd(t('osd.shakeMode', { mode: getShakeModeName(this.shakable) }));
     this.notifyUi();
   }
 
@@ -1517,7 +1753,7 @@ export class GameController {
 
     this.currentMode = 0;
     this.currentPattern = 1;
-    this.lastGasName = PATTERN_NAMES[0][1];
+    this.lastGasName = getPatternName(0, 1);
     this.gasNumScale = 2.0;
     this.gasSizeScale = 2.0;
     this.gasSpeedScale = 2.0;
@@ -1551,6 +1787,7 @@ export class GameController {
       for (const img of this.images) {
         if (img.storageId) {
           if (img.depthTex) this.renderer.deleteDepthTexture(img.depthTex);
+          if (img.objectUrl) URL.revokeObjectURL(img.objectUrl);
         } else {
           keptImages.push(img);
         }
@@ -1572,7 +1809,7 @@ export class GameController {
       this.selectImage(0, false, true);
     }
     this.saveAllStateNow();
-    this.showOsd(clearUploadedAssets ? '已彻底恢复出厂默认（含清空上传素材）' : '已恢复全部参数为默认值');
+    this.showOsd(clearUploadedAssets ? t('osd.resetFactory') : t('osd.resetParams'));
     this.notifyUi();
   }
 
@@ -1587,21 +1824,21 @@ export class GameController {
     if (!this.hasCustomMouseImage()) {
       this.victimStatus = 0;
       this.renderer.canvas.style.cursor = 'default';
-      this.showOsd('请先上传自定义鼠标图像');
+      this.showOsd(t('osd.needMouseUpload'));
       this.notifyUi();
       return;
     }
     if (ctrl) {
       this.victimStatus = -1;
-      this.showOsd('鼠标图像：锁定当前帧');
+      this.showOsd(t('osd.mousePinned'));
     } else {
       this.victimStatus = (this.victimStatus + 1) % 5;
       if (this.victimStatus === 0) {
         this.renderer.canvas.style.cursor = 'default';
-        this.showOsd('鼠标图像：已关闭');
+        this.showOsd(t('osd.mouseOff'));
       } else {
-        const modeNames = ['', '原尺寸', '2× 放大', '4× 放大', '缩小'];
-        this.showOsd(`鼠标图像：${modeNames[this.victimStatus] || '开启'}`);
+        const modeNames = ['', t('osd.mouseMode1'), t('osd.mouseMode2'), t('osd.mouseMode3'), t('osd.mouseMode4')];
+        this.showOsd(t('osd.mouseMode', { mode: modeNames[this.victimStatus] || t('common.on') }));
       }
     }
     this.saveSessionState();
@@ -1662,7 +1899,13 @@ export class GameController {
 
   importSavFile(text: string): void {
     const parsed = parseSavText(text);
-    for (const [k, v] of parsed.entries()) this.holesMap.set(k, v);
+    for (const [k, v] of parsed.entries()) {
+      const prev = this.holesMap.get(k);
+      if (typeof prev?.depthOffset === 'number' && Number.isFinite(prev.depthOffset)) {
+        v.depthOffset = prev.depthOffset;
+      }
+      this.holesMap.set(k, v);
+    }
     saveHolesLocal(this.holesMap);
     this.selectImage(this.curImgIndex, false);
     this.showOsd(`Imported ${parsed.size} hole records`);
@@ -1689,7 +1932,7 @@ export class GameController {
     a.download = `FartStudio_${Date.now()}.png`;
     a.href = this.renderer.canvas.toDataURL('image/png');
     a.click();
-    this.showOsd('截图已保存');
+    this.showOsd(t('osd.screenshotSaved'));
   }
 
   // --- Input Event Handlers ---
@@ -1728,7 +1971,7 @@ export class GameController {
       if (e.ctrlKey && this.memoryMode === 0 && digit < GM.MEMORY_AREA_MAX) {
         this.memoryArea = digit;
         this.memoryMode = 2;
-        this.showOsd(`Play Memory ${digit + 1}`);
+        this.showOsd(t('osd.playMemorySlot', { num: digit + 1 }));
         this.notifyUi();
         e.preventDefault();
         return;
@@ -1999,7 +2242,7 @@ export class GameController {
         this.setHoleAlarm = -1;
         this.nowSetting = true;
         this.extraHoles = [];
-        this.showOsd('Please click HOLE!!');
+        this.showOsd(t('osd.placePrimary'));
         this.notifyUi();
       }
     }
@@ -2061,7 +2304,9 @@ export class GameController {
         this.playCurrentVoice();
       }
     } else if (this.fartingTime > GM.BURST_THRESH && !this.ini.synchroMode) {
-      if (Math.random() * 10 < 1.0) {
+      // Avoid stacking overlapping long synth buffers when an active synth sound is already playing
+      const synthBusy = this.synthConfig.mode === 'synth' && this.audio.isPlaying(this.prevFartSound);
+      if (!synthBusy && Math.random() * 10 < 1.0) {
         this.prevFartSound = this.playFartSe(this.getCurrentSeCategory(), 0.5);
       }
     }
@@ -2115,10 +2360,18 @@ export class GameController {
       if (this.markers[i].frame >= 32) this.markers.splice(i, 1);
     }
 
-    // 15. OSD decay
+    // 15. OSD decay & virtual depth-plane preview fade
     if (this.osd) {
       this.osd.dispTime--;
       if (this.osd.dispTime < 0) this.osd = null;
+    }
+    if (this.depthPlaneHolding || this.depthPlaneHoldFrames > 0) {
+      if (!this.depthPlaneHolding && this.depthPlaneHoldFrames > 0) {
+        this.depthPlaneHoldFrames--;
+      }
+      this.depthPlaneAlpha = Math.min(1, this.depthPlaneAlpha + 0.25);
+    } else if (this.depthPlaneAlpha > 0) {
+      this.depthPlaneAlpha = Math.max(0, this.depthPlaneAlpha - 0.09);
     }
 
     // 16. End Step: Vacuum off + fartingTime decrement
@@ -2172,7 +2425,7 @@ export class GameController {
       this.debugMessage = res.gasName;
 
       // Pop in LIFO order matching ds_stack
-      const hasDepth = this.hasCurrentDepthMap();
+      const hasDepth = this.isDepthEffectActive();
       const holeD = this.getPrimaryHoleDepth();
       const mouseD = this.getDepthAtWorld(this.mouseWorldX - this.bgOffsetX, this.mouseWorldY - this.bgOffsetY);
       const drift = this.depthSettings.depthDrift;
@@ -2288,13 +2541,22 @@ export class GameController {
         this.registry.size(ptId, 0.25, 0.25, baseSizeIncr * this.gasSizeScale, 0);
         if (shotNum === 0) continue;
 
-        // Primary hole burst with 3D depth initialization
+        const colorable = this.allPtSet.has(ptId);
+
+        // Primary hole burst with 3D depth & optional per-hole color override
         this.ps.spawnDepth = baseMainZ;
         this.ps.spawnVz = baseMainVz;
         this.ps.spawnZSpread = zSpread;
+        if (colorable && this.primaryHole.color) {
+          this.ps.spawnColor1 = this.primaryHole.color.c1;
+          this.ps.spawnColor2 = this.primaryHole.color.c2;
+        } else {
+          this.ps.spawnColor1 = null;
+          this.ps.spawnColor2 = null;
+        }
         this.ps.emitterBurst(this.hipEm, ptId, shotNum);
 
-        // Multi-hole bursts
+        // Multi-hole bursts (each extra hole supports its own 3D depth & custom smoke color)
         for (let hi = 0; hi < this.extraHoles.length; hi++) {
           const ex = this.extraHoles[hi];
           const exX = ex.x + this.bgOffsetX;
@@ -2308,9 +2570,18 @@ export class GameController {
           const exD = this.getDepthAtWorld(ex.x, ex.y);
           this.ps.spawnDepth = clamp(exD + this.depthSettings.depthOffset, 0.02, 0.98);
           this.ps.spawnVz = hasDepth ? ((mouseD - exD) * 0.015 + 0.0025) * drift : 0;
+          if (colorable && ex.color) {
+            this.ps.spawnColor1 = ex.color.c1;
+            this.ps.spawnColor2 = ex.color.c2;
+          } else {
+            this.ps.spawnColor1 = null;
+            this.ps.spawnColor2 = null;
+          }
           this.ps.emitterBurst(this.hipEmEx[hi], ptId, shotNum);
         }
       }
+      this.ps.spawnColor1 = null;
+      this.ps.spawnColor2 = null;
 
       const shouldCut = this.releaseAfterEmit[this.currentPattern];
       this.emitParticle.fill(false);
@@ -2371,17 +2642,18 @@ export class GameController {
     const rs = this.roomSpeed;
     const item = this.currentImage;
     const useDepthShake = Boolean(
-      this.depthSettings.depthShakeEnabled && item?.depthTex && this.renderer.isWebGL,
+      this.depthSettings.enabled && this.depthSettings.depthShakeEnabled && item?.depthTex && this.renderer.isWebGL,
     );
 
     if (this.fartingTime > 0 && this.shakeAlarm === -1 && this.shakable !== 0) {
+      this.shakePreviewing = false;
       this.shakeAlarm = Math.round(this.fartingTime + rs / 5);
-    } else if (this.fartingTime <= 0 && this.shakeAlarm > rs / 2 && this.shakable !== 0) {
+    } else if (this.fartingTime <= 0 && !this.shakePreviewing && this.shakeAlarm > rs / 2 && this.shakable !== 0) {
       this.shakeAlarm = Math.round(rs / 4);
     }
 
     if (this.shakeAlarm > 0) {
-      const lvl = this.lastSoundLevel;
+      const lvl = this.shakePreviewing ? Math.max(this.lastSoundLevel, 0.72) : this.lastSoundLevel;
       const spd = this.ini.shakeSpeed;
       const pwr = this.ini.shake;
       let nvalue: number;
@@ -2451,6 +2723,7 @@ export class GameController {
       this.shakeAlarm--;
       if (this.shakeAlarm === 0) {
         this.shakeAlarm = -1;
+        this.shakePreviewing = false;
         this.depthShakeUvX = 0;
         this.depthShakeUvY = 0;
         this.depthShakePulse = 0;
@@ -2569,24 +2842,42 @@ export class GameController {
     const item = this.currentImage;
     const drawMainTex = (tex: TextureAsset) => {
       if (!item) return;
+      const depthActive = Boolean(this.depthSettings.enabled && item.depthTex && r.isWebGL);
       const useDepthImg = Boolean(
-        item.depthTex &&
-          r.isWebGL &&
+        depthActive &&
           (this.depthSettings.showHeatmap ||
+            this.depthPlaneAlpha > 0.005 ||
             (this.depthSettings.depthShakeEnabled &&
               (this.depthShakeUvX !== 0 || this.depthShakeUvY !== 0 || this.depthShakePulse !== 0))),
       );
       if (useDepthImg && item.depthTex) {
+        const invW = 1 / Math.max(1, item.width);
+        const invH = 1 / Math.max(1, item.height);
+        const holeUvX = clamp(this.primaryHole.x * invW, 0, 1);
+        const holeUvY = clamp(this.primaryHole.y * invH, 0, 1);
+        const holeD = this.getPrimaryHoleDepth();
+        const holes = [{ uvX: holeUvX, uvY: holeUvY, depth: holeD }];
+        for (const ex of this.extraHoles) {
+          if (holes.length >= 10) break;
+          holes.push({
+            uvX: clamp(ex.x * invW, 0, 1),
+            uvY: clamp(ex.y * invH, 0, 1),
+            depth: this.getDepthAtWorld(ex.x, ex.y),
+          });
+        }
         r.drawDepthImage(tex, this.bgOffsetX, this.bgOffsetY, {
           depthTex: item.depthTex,
-          holeUvX: clamp(this.primaryHole.x / Math.max(1, item.width), 0, 1),
-          holeUvY: clamp(this.primaryHole.y / Math.max(1, item.height), 0, 1),
-          holeDepth: this.getPrimaryHoleDepth(),
+          holeUvX,
+          holeUvY,
+          holeDepth: holeD,
+          holes,
           shakeUvX: this.depthShakeUvX,
           shakeUvY: this.depthShakeUvY,
           pulse: this.depthShakePulse,
           focus: this.depthSettings.shakeFocus,
           heatmapAlpha: this.depthSettings.showHeatmap ? 0.58 : 0.0,
+          planePreviewAlpha: this.depthPlaneAlpha,
+          planeDepth: clamp(holeD + this.depthSettings.depthOffset, 0.02, 0.98),
         });
       } else {
         r.drawSprite(tex, this.bgOffsetX, this.bgOffsetY, 1, 1, 0, 1, 1, 1, 1, false);
@@ -2607,22 +2898,38 @@ export class GameController {
     // 3. Particle systems (ps at depth -1, ps2 at depth -0.9) with 3D volumetric shading & depth occlusion
     const pScale = this.getEffectiveParticleScale();
     const pAlpha = clamp(this.ini.globalParticleAlpha, 0.2, 1.0);
-    const depthPartOpts: DepthParticleRenderOptions | undefined = item
-      ? {
-          depthTex: item.depthTex,
-          imgX: this.bgOffsetX,
-          imgY: this.bgOffsetY,
-          imgW: item.width,
-          imgH: item.height,
-          occlusionEnabled: this.depthSettings.occlusionEnabled && !this.touka,
-          occlusionSoftness: this.depthSettings.occlusionSoftness,
-          volumetricStrength: this.depthSettings.volumetricStrength,
-          perspectiveStrength: item.depthTex ? this.depthSettings.depthDrift : 0,
-          refDepth: this.getPrimaryHoleDepth(),
-        }
-      : undefined;
+    const depthPartOpts: DepthParticleRenderOptions | undefined =
+      item && this.depthSettings.enabled
+        ? {
+            depthTex: item.depthTex,
+            imgX: this.bgOffsetX,
+            imgY: this.bgOffsetY,
+            imgW: item.width,
+            imgH: item.height,
+            occlusionEnabled: this.depthSettings.occlusionEnabled && !this.touka,
+            occlusionSoftness: this.depthSettings.occlusionSoftness,
+            volumetricStrength: this.depthSettings.volumetricStrength,
+            depthSizeStrength:
+              item.depthTex && this.depthSettings.depthSizeEnabled
+                ? this.depthSettings.depthSizeStrength
+                : 0,
+            refDepth: this.getPrimaryHoleDepth(),
+          }
+        : undefined;
+    const clipParticles = Boolean(item && this.ini.clipParticlesToImage);
+    if (clipParticles && item) {
+      r.setWorldClipRect({
+        x: this.bgOffsetX,
+        y: this.bgOffsetY,
+        w: item.width,
+        h: item.height,
+      });
+    }
     if (this.ps2.count > 0) r.drawPartSystem(this.ps2, pScale, pAlpha, depthPartOpts);
     r.drawPartSystem(this.ps, pScale, pAlpha, depthPartOpts);
+    if (clipParticles) {
+      r.setWorldClipRect(null);
+    }
 
     // 4. Main image IN FRONT OF particles when [F8] is ON
     if (item && this.touka) {

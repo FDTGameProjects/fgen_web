@@ -1,5 +1,6 @@
 import { bgrIntToRgb, clamp, GM, PtShape, rgb, type RGB } from '../engine/constants';
 import type { PartTypeRegistry } from '../engine/particleEngine';
+import { getPatternName } from '../i18n';
 
 /** Configure two-color particle gradient. */
 export function setPtColor2(reg: PartTypeRegistry, pt: number, col1: RGB, col2: RGB): void {
@@ -574,7 +575,7 @@ export function prepareModePattern(
   const items: { ptId: number; baseNum: number }[] = [];
   let exRange = 0;
   let baseTime = 1;
-  const gasName = PATTERN_NAMES[mode]?.[pattern] ?? 'UNKNOWN';
+  const gasName = getPatternName(mode, pattern);
 
   const setDir = (pt: number, halfRange: number, dirIncr = 0) => {
     reg.direction(pt, gasDir - halfRange, gasDir + halfRange, dirIncr, 0);
