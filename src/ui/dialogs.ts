@@ -2760,12 +2760,20 @@ export class DialogManager {
     const actions = document.createElement('div');
     actions.className = 'modal-actions';
     actions.style.marginTop = '12px';
+
+    const issueLink = document.createElement('a');
+    issueLink.className = 'btn-secondary';
+    issueLink.href = 'https://github.com/FDTGameProjects/fgen_web/issues';
+    issueLink.target = '_blank';
+    issueLink.rel = 'noopener noreferrer';
+    issueLink.textContent = t('aboutDlg.reportIssue');
+
     const okBtn = document.createElement('button');
     okBtn.type = 'button';
     okBtn.className = 'btn-primary';
     okBtn.textContent = t('common.close');
     okBtn.onclick = () => this.close();
-    actions.appendChild(okBtn);
+    actions.append(issueLink, okBtn);
     wrap.appendChild(actions);
 
     this.openCard(t('aboutDlg.title'), wrap, 390);

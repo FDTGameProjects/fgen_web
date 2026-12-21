@@ -649,6 +649,7 @@ export const en: TranslationDict = {
   'aboutDlg.author': 'Author',
   'aboutDlg.origAuthor': 'Original Game Author',
   'aboutDlg.desc': 'An interactive FX tool for desktop and mobile touch, built on WebGL2, Web Audio API and Depth Anything V2.',
+  'aboutDlg.reportIssue': 'Report Issue (GitHub) ↗',
 
   // ==================== Language Picker Dialog ====================
   'langDlg.title': 'Interface Language / Language',

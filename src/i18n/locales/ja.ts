@@ -649,6 +649,7 @@ export const ja: TranslationDict = {
   'aboutDlg.author': '作者',
   'aboutDlg.origAuthor': '元ゲームの作者',
   'aboutDlg.desc': 'WebGL2、Web Audio API、Depth Anything V2 を使ったインタラクティブなエフェクトツールです。パソコンとスマホのタッチ操作に対応しています。',
+  'aboutDlg.reportIssue': '不具合・要望を報告 (GitHub) ↗',
 
   // ==================== Language Picker Dialog ====================
   'langDlg.title': '表示言語 / Language',

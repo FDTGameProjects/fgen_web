@@ -649,6 +649,7 @@ export const ko: TranslationDict = {
   'aboutDlg.author': '제작자',
   'aboutDlg.origAuthor': '원본 게임 제작자',
   'aboutDlg.desc': 'WebGL2, Web Audio API, Depth Anything V2를 사용한 인터랙티브 이펙트 도구입니다. PC와 모바일 터치를 모두 지원합니다.',
+  'aboutDlg.reportIssue': '문제 제보 (GitHub Issues) ↗',
 
   // ==================== Language Picker Dialog ====================
   'langDlg.title': '인터페이스 언어 / Language',

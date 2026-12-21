@@ -789,6 +789,15 @@ body {
   border: 1px solid transparent;
 }
 
+a.btn-primary,
+a.btn-secondary,
+a.btn-danger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  text-decoration: none;
+}
+
 .btn-primary {
   background: var(--bg-active);
   color: #fff;

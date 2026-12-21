@@ -648,6 +648,7 @@ export const zh = {
   'aboutDlg.author': '作者',
   'aboutDlg.origAuthor': '原游戏作者',
   'aboutDlg.desc': '基于 WebGL2、Web Audio API 和 Depth Anything V2 的互动特效工具，桌面和手机触屏都能用。',
+  'aboutDlg.reportIssue': '反馈问题 (GitHub Issues) ↗',
 
   // ==================== Language Picker Dialog ====================
   'langDlg.title': '选择界面语言 / Language',
